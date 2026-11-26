@@ -2,65 +2,72 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall
-
-import urllib.parse
 import math
-from typing import Any
+import time
+import urllib.parse
 from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
 
-from ..failure import FailureDiagnostics
 from ..extraction.html.availability_policy import AvailabilityPolicy
+from ..extraction.html.landing import REDIRECT_STATUS_CODES
 from ..extraction.html.provider_rules import (
     ATYPON_FRONT_MATTER_CONTAINS_TOKENS,
+    WILEY_FORMULA_CONTAINER_TOKENS,
+    WILEY_FRONT_MATTER_EXACT_TEXTS,
+    WILEY_SITE_RULE_OVERRIDES,
+    DomHooks,
     ProviderCleanupRules,
     ProviderFormulaRules,
     ProviderFrontMatterRules,
     ProviderHtmlRules,
-    DomHooks,
-    WILEY_FORMULA_CONTAINER_TOKENS,
-    WILEY_FRONT_MATTER_EXACT_TEXTS,
-    WILEY_SITE_RULE_OVERRIDES,
 )
+from ..failure import FailureDiagnostics
 from ..http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-    HttpRequestPolicy,
     PDF_ACCEPT_HEADER,
     PDF_MIME_TYPE,
+    HttpRequestPolicy,
     RequestFailure,
     provider_request_policy,
 )
-from ..extraction.html.landing import REDIRECT_STATUS_CODES
-from ..provider_catalog import (
-    ATYPON_DEFAULT_PDF_PATH_TEMPLATES,
-    ProviderRouteSpec,
-    ProviderSpec,
-    provider_api_url_template,
-)
-from ..pdf_limits import pdf_max_bytes
-from ..quality.html_signals import WILEY_SIGNAL_SET
-from ..runtime import RuntimeContext
 from ..models import AssetProfile
-from ..tracing import fulltext_marker, trace_event
+from ..pdf_limits import pdf_max_bytes
+from ..provider_catalog import provider_api_url_template
+from ..quality.access_boundary import propagate_paywall
+from ..quality.html_signals import WILEY_SIGNAL_SET
+from ..reason_codes import NO_RESULT, NOT_CONFIGURED, OK, PDF_FALLBACK
+from ..runtime import RuntimeContext
+from ..tracing import fulltext_event, trace_event
 from ..utils import normalize_text
 from . import _wiley_html, browser_workflow
-from .browser_workflow.shared import BrowserWorkflowDeps, default_browser_workflow_deps
-from ._pdf_fallback import PdfFallbackFailure, PdfFallbackStrategy, fetch_pdf_over_http
+from ._definitions import PROVIDER_DEFINITIONS
 from ._pdf_common import (
+    PdfFetchFailure,
     PdfFetchResult,
     pdf_asset_output_dir,
     pdf_asset_profile_from_context,
     pdf_fetch_result_assets,
-    pdf_fetch_result_warnings,
     pdf_fetch_result_from_response,
+    pdf_fetch_result_timings,
+    pdf_fetch_result_warnings,
 )
+from ._pdf_fallback import PdfFallbackStrategy, fetch_pdf_over_http
+from ._registry import BrowserAssetPolicy, BrowserPagePolicy, ProviderBundle
 from ._waterfall import (
-    ProviderWaterfallStep,
     ProviderWaterfallState,
+    ProviderWaterfallStep,
     run_provider_waterfall,
 )
-from ._registry import ProviderBundle
-from ..reason_codes import NO_RESULT, NOT_CONFIGURED, OK, PDF_FALLBACK
+from ._wiley_asset_policy import (
+    _wiley_link,
+    activate_wiley_supplement,
+    annotate_wiley_preview,
+)
+from ._wiley_http_review import (
+    _remaining_wiley_review_candidates,
+    _wiley_http_access_status_review,
+)
 from .base import (
     ProviderContent,
     ProviderFailure,
@@ -69,79 +76,11 @@ from .base import (
     build_provider_status_check,
     summarize_capability_status,
 )
+from .browser_workflow.shared import BrowserWorkflowDeps, default_browser_workflow_deps
 
-_PROVIDER_SPEC = ProviderSpec(
-    name="wiley",
-    display_name="Wiley",
-    official=True,
-    domains=("onlinelibrary.wiley.com", "wiley.com", "www.wiley.com"),
-    doi_prefixes=("10.1002/", "10.1111/"),
-    publisher_aliases=(
-        "wiley",
-        "wiley blackwell",
-        "john wiley and sons",
-        "john wiley sons",
-    ),
-    asset_default="body",
-    probe_capability="routing_signal",
-    provider_managed_abstract_only=True,
-    status_order=3,
-    base_domains=("onlinelibrary.wiley.com",),
-    html_path_templates=("/doi/{doi}", "/doi/full/{doi}"),
-    pdf_path_templates=(
-        *ATYPON_DEFAULT_PDF_PATH_TEMPLATES,
-        "/doi/pdfdirect/{doi}",
-        "/wol1/doi/{doi}/fullpdf",
-    ),
-    crossref_pdf_position=1,
-    api_url_templates=(
-        (
-            "tdm_pdf",
-            "https://api.wiley.com/onlinelibrary/tdm/v1/articles/{doi}",
-        ),
-    ),
-    sensitive_headers=("wiley-tdm-client-token",),
-    env_requirements=(),
-    batch_concurrency=1,
-    routes=(
-        ProviderRouteSpec(name="metadata", kind="metadata"),
-        ProviderRouteSpec(
-            name="browser_html",
-            kind="html",
-            browser_optional=True,
-            browser_preflight=True,
-            auth_supported=True,
-            requires_playwright=True,
-            concurrency=1,
-            timeout_seconds=120,
-        ),
-        ProviderRouteSpec(
-            name="tdm_pdf",
-            kind="pdf",
-            transport="api",
-            requires_pdf_conversion=True,
-        ),
-        ProviderRouteSpec(
-            name="browser_pdf",
-            kind="pdf",
-            browser_optional=True,
-            browser_preflight=True,
-            requires_playwright=True,
-            requires_pdf_conversion=True,
-            concurrency=1,
-            timeout_seconds=120,
-        ),
-        ProviderRouteSpec(
-            name="assets",
-            kind="assets",
-            browser_optional=True,
-            requires_playwright=True,
-            timeout_seconds=20,
-            concurrency=2,
-            transient_retries=0,
-        ),
-    ),
-)
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["wiley"]
+
+_PROVIDER_SPEC = _PROVIDER_DEFINITION.catalog
 
 WILEY_TDM_CLIENT_TOKEN_ENV_VAR = "WILEY_TDM_CLIENT_TOKEN"
 WILEY_TDM_API_TEMPLATE_NAME = "tdm_pdf"
@@ -184,6 +123,7 @@ def _fetch_wiley_tdm_pdf_result(
             int(math.ceil(context.remaining_seconds(active_timeout))),
         )
     request_headers = {"Accept": PDF_ACCEPT_HEADER, **dict(headers)}
+    download_started_at = time.perf_counter_ns()
     try:
         response = transport.request(
             "GET",
@@ -193,7 +133,7 @@ def _fetch_wiley_tdm_pdf_result(
             request_policy=route_policy,
         )
     except RequestFailure as exc:
-        raise PdfFallbackFailure(
+        raise PdfFetchFailure(
             "pdf_download_failed",
             f"Failed to download Wiley API PDF fallback candidate: {exc}",
             details={
@@ -204,6 +144,7 @@ def _fetch_wiley_tdm_pdf_result(
             },
         ) from exc
 
+    download_ms = (time.perf_counter_ns() - download_started_at) / 1_000_000
     response_headers = {
         str(key).lower(): str(value)
         for key, value in (response.get("headers") or {}).items()
@@ -212,7 +153,7 @@ def _fetch_wiley_tdm_pdf_result(
     location = normalize_text(response_headers.get("location"))
     if int(response.get("status_code") or 0) in REDIRECT_STATUS_CODES and location:
         redirected_url = urllib.parse.urljoin(api_url, location)
-        return PdfFallbackStrategy(
+        result = PdfFallbackStrategy(
             transport=transport,
             provider_name="wiley",
             headers=request_headers,
@@ -224,17 +165,22 @@ def _fetch_wiley_tdm_pdf_result(
             context=context,
             fetcher=fetch_pdf_over_http,
         ).fetch([redirected_url])
+        download_ms += result.diagnostics["download_ms"]
+    else:
+        result = pdf_fetch_result_from_response(
+            response,
+            artifact_dir=artifact_dir,
+            asset_profile=asset_profile,
+            asset_output_dir=asset_output_dir,
+            source_url=api_url,
+            final_url=final_url,
+            not_pdf_message="Wiley API PDF fallback did not return a PDF file.",
+            allow_pdf_only=True,
+            expected_identity=expected_identity,
+        )
 
-    return pdf_fetch_result_from_response(
-        response,
-        artifact_dir=artifact_dir,
-        asset_profile=asset_profile,
-        asset_output_dir=asset_output_dir,
-        source_url=api_url,
-        final_url=final_url,
-        not_pdf_message="Wiley API PDF fallback did not return a PDF file.",
-        allow_pdf_only=True,
-        expected_identity=expected_identity,
+    return replace(
+        result, diagnostics={**result.diagnostics, "download_ms": round(download_ms, 3)}
     )
 
 
@@ -408,7 +354,7 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
                     },
                     context=context,
                 )
-            except PdfFallbackFailure as exc:
+            except PdfFetchFailure as exc:
                 propagate_paywall(exc)
                 raise ProviderFailure(
                     NO_RESULT,
@@ -431,11 +377,14 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
                     content_type=PDF_MIME_TYPE,
                     body=pdf_result.pdf_bytes,
                     markdown_text=pdf_result.markdown_text,
-                    diagnostics=(
-                        {"html_failure": dict(bootstrap.html_failure_diagnostics)}
-                        if bootstrap.html_failure_diagnostics
-                        else {}
-                    ),
+                    diagnostics={
+                        PDF_FALLBACK: pdf_fetch_result_timings(pdf_result),
+                        **(
+                            {"html_failure": dict(bootstrap.html_failure_diagnostics)}
+                            if bootstrap.html_failure_diagnostics
+                            else {}
+                        ),
+                    },
                     html_failure_reason=bootstrap.html_failure_reason,
                     html_failure_message=bootstrap.html_failure_message,
                     suggested_filename=pdf_result.suggested_filename,
@@ -484,7 +433,7 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
                     html_failure_message=bootstrap.html_failure_message,
                     html_failure_diagnostics=bootstrap.html_failure_diagnostics,
                     warnings=[],
-                    success_source_trail=[],
+                    success_events=[],
                     success_warning=(
                         "Full text was extracted from the Wiley publisher PDF/ePDF fallback after the HTML path was not usable."
                     ),
@@ -492,7 +441,7 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
                     context=context,
                     deps=self.deps,
                 )
-            except PdfFallbackFailure as exc:
+            except PdfFetchFailure as exc:
                 propagate_paywall(exc)
                 raise ProviderFailure(
                     NO_RESULT,
@@ -574,19 +523,23 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
                 + " ".join(failure_parts),
                 missing_env=missing_env,
                 warnings=state.warnings,
-                source_trail=state.source_trail,
                 trace=(
                     [
-                        trace_event(
-                            "fulltext",
-                            f"{self.name}_html",
-                            "fail",
-                            code=bootstrap.html_failure_reason,
-                            message=bootstrap.html_failure_message,
-                        )
+                        *(state.events or []),
+                        *(
+                            [
+                                trace_event(
+                                    "fulltext",
+                                    f"{self.name}_html",
+                                    "fail",
+                                    code=bootstrap.html_failure_reason,
+                                    message=bootstrap.html_failure_message,
+                                )
+                            ]
+                            if bootstrap.html_failure_reason
+                            else [] or []
+                        ),
                     ]
-                    if bootstrap.html_failure_reason
-                    else []
                 ),
             )
 
@@ -594,10 +547,10 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
             label="browser_pdf",
             route_name="browser_pdf",
             run=run_browser_pdf,
-            failure_marker=fulltext_marker(self.name, "fail", route="pdf_browser"),
-            success_markers=(
-                fulltext_marker(self.name, "ok", route="pdf_browser"),
-                fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+            failure_event=fulltext_event(self.name, "fail", route="pdf_browser"),
+            success_events=(
+                fulltext_event(self.name, "ok", route="pdf_browser"),
+                fulltext_event(self.name, "ok", route=PDF_FALLBACK),
             ),
             failure_warning=browser_failure_warning,
         )
@@ -605,10 +558,10 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
             label="pdf_api",
             route_name="tdm_pdf",
             run=run_tdm_api,
-            failure_marker=fulltext_marker(self.name, "fail", route="pdf_api"),
-            success_markers=(
-                fulltext_marker(self.name, "ok", route="pdf_api"),
-                fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+            failure_event=fulltext_event(self.name, "fail", route="pdf_api"),
+            success_events=(
+                fulltext_event(self.name, "ok", route="pdf_api"),
+                fulltext_event(self.name, "ok", route=PDF_FALLBACK),
             ),
             continue_codes=(NO_RESULT, NOT_CONFIGURED),
             failure_warning=tdm_failure_warning,
@@ -635,16 +588,33 @@ class WileyClient(browser_workflow.BrowserWorkflowClient):
             context=context,
             client=self,
             initial_warnings=initial_warnings,
-            initial_source_trail=[fulltext_marker(self.name, "fail", route="html")],
+            initial_events=[fulltext_event(self.name, "fail", route="html")],
             final_failure_factory=final_failure,
         )
 
 
 PROVIDER_BUNDLE = ProviderBundle(
+    browser_page_policy=BrowserPagePolicy(
+        review_http_status=_wiley_http_access_status_review,
+        remaining_review_candidates=_remaining_wiley_review_candidates,
+    ),
+    browser_asset_policy=BrowserAssetPolicy(
+        supplement_failure_prefix="wiley_supplement",
+        supplement_link=_wiley_link,
+        supplement_activate=activate_wiley_supplement,
+        click_supplements=True,
+        retry_supplementary=False,
+        annotate_preview=annotate_wiley_preview,
+        annotate_browser_only_previews=True,
+        preview_uses_merged_failures=True,
+        small_formula_images=True,
+        target_match_kinds=("figure",),
+        wait_for_target_image=True,
+    ),
     client_factory=WileyClient,
     catalog=_PROVIDER_SPEC,
     html_rules=ProviderHtmlRules(
-        name="wiley",
+        name=_PROVIDER_DEFINITION.rules_name,
         cleanup=ProviderCleanupRules(
             extraction_drop_keywords=("citation-tools", "publicationhistory"),
         ),
@@ -668,5 +638,5 @@ PROVIDER_BUNDLE = ProviderBundle(
             asset_body_container=_wiley_html.wiley_asset_body_container,
         ),
     ),
-    sources=("wiley_browser",),
+    sources=_PROVIDER_DEFINITION.sources,
 )

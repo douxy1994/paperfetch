@@ -2,39 +2,37 @@
 
 from __future__ import annotations
 
-from ..models.markdown import replace_markdown_image_url
-
-
-from ..quality.access_boundary import raise_for_paywall
-from ..acquisition import PDF_RENDER_REVISION
-
-import json
+import contextlib
 import functools
+import hashlib
+import json
+import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
-import contextlib
+import time
+import unicodedata
+import urllib.parse
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
-from collections.abc import Mapping, Sequence
-import hashlib
-import urllib.parse
-import unicodedata
 
 from cachetools import LRUCache
 from rapidfuzz.fuzz import partial_ratio
 
+from ..acquisition import PDF_RENDER_REVISION
 from ..common_patterns import WORD_TOKEN_PATTERN
 from ..http import PDF_ACCEPT_HEADER, is_pdf_content_type
-from ..models.markdown import replace_markdown_images
+from ..models.markdown import replace_markdown_image_url, replace_markdown_images
 from ..pdf_limits import pdf_max_bytes
 from ..publisher_identity import extract_doi, validate_extracted_identity
+from ..quality.access_boundary import raise_for_paywall
 from ..utils import normalize_text, sanitize_filename
-from .browser_runtime.seed import CLOUDFLARE_COOKIE_NAMES, _CLOUDFLARE_COOKIE_PREFIXES
 from ._pdf_document import non_article_pdf_reason
 
 PdfAssetProfile = Literal["none", "body", "all"]
@@ -60,6 +58,17 @@ def pdf_fetch_result_assets(pdf_result: Any) -> list[dict[str, Any]]:
         return [dict(item) for item in assets if isinstance(item, Mapping)]
     except TypeError:
         return []
+
+
+def pdf_fetch_result_timings(pdf_result: PdfFetchResult) -> dict[str, Any]:
+    diagnostics = getattr(pdf_result, "diagnostics", None)
+    if not isinstance(diagnostics, Mapping):
+        return {}
+    return {
+        key: diagnostics[key]
+        for key in ("download_ms", "conversion_ms", "pdf_markdown_cache")
+        if key in diagnostics
+    }
 
 
 def pdf_fetch_result_warnings(pdf_result: Any) -> list[str]:
@@ -134,6 +143,7 @@ class _PdfTextLayerStats:
 class PdfMarkdownRenderResult:
     markdown_text: str
     assets: list[dict[str, Any]] = field(default_factory=list)
+    conversion_ms: float = 0
 
 
 def _positive_int_env(name: str, default: int) -> int:
@@ -300,37 +310,19 @@ def _render_pdf_markdown_result_with_cache(
         if cached is not None:
             return _copy_pdf_markdown_render_result(cached), "hit"
 
+    started_at = time.perf_counter_ns()
     result = render_pdf_markdown_result(
         pdf_path,
         asset_profile=asset_profile,
         asset_output_dir=asset_output_dir,
         source_url=source_url,
     )
+    conversion_ms = round((time.perf_counter_ns() - started_at) / 1_000_000, 3)
     if cache is not None and cache_key is not None:
         with _PDF_MARKDOWN_RENDER_CACHE_LOCK:
             cache[cache_key] = _copy_pdf_markdown_render_result(result)
-        return result, "miss"
-    return result, "disabled"
-
-
-def sanitize_storage_state(path: Path) -> Path:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    cookies = payload.get("cookies", []) or []
-    filtered_cookies = [
-        cookie
-        for cookie in cookies
-        if cookie.get("name") not in CLOUDFLARE_COOKIE_NAMES
-        and not str(cookie.get("name", "")).startswith(_CLOUDFLARE_COOKIE_PREFIXES)
-    ]
-    payload["cookies"] = filtered_cookies
-
-    fd, temp_path = tempfile.mkstemp(prefix="playwright_state_", suffix=".json")
-    temp_file = Path(temp_path)
-    os.close(fd)
-    temp_file.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return temp_file
+        return replace(result, conversion_ms=conversion_ms), "miss"
+    return replace(result, conversion_ms=conversion_ms), "disabled"
 
 
 def filename_from_headers(headers: Mapping[str, str] | None) -> str | None:
@@ -465,7 +457,7 @@ def _call_pdf_renderer_with_tessdata_retry(
         return renderer(*args, **kwargs)
 
 
-def _render_default_pdf_markdown(
+def _render_default_pdf_markdown_in_process(
     pdf_path: Path, *, image_dir: Path | None = None
 ) -> str:
     try:
@@ -496,7 +488,7 @@ def _render_default_pdf_markdown(
     )
 
 
-def _render_transparent_pdf_markdown(pdf_path: Path) -> str:
+def _render_transparent_pdf_markdown_in_process(pdf_path: Path) -> str:
     try:
         from pymupdf4llm.helpers import pymupdf_rag
     except (
@@ -846,6 +838,7 @@ def pdf_fetch_result_from_response(
         source_url=source_url,
         final_url=resolved_final_url,
         pdf_bytes=pdf_bytes,
+        bytes_transport="http",
         suggested_filename=filename_from_headers(response_headers),
         allow_pdf_only=allow_pdf_only,
         expected_identity=expected_identity,
@@ -889,6 +882,8 @@ def pdf_fetch_result_from_bytes(
     source_url: str,
     final_url: str,
     pdf_bytes: bytes,
+    bytes_transport: Literal["http", "browser_response", "browser_download"]
+    | None = None,
     suggested_filename: str | None = None,
     expected_identity: Mapping[str, Any] | None = None,
 ) -> PdfFetchResult:
@@ -904,6 +899,7 @@ def pdf_fetch_result_from_bytes(
             details={
                 "source_url": source_url,
                 "final_url": final_url,
+                "bytes_transport": bytes_transport,
                 "pdf_sha256": pdf_sha256,
             },
         )
@@ -1055,7 +1051,7 @@ def pdf_fetch_result_from_bytes(
                     )
 
         warnings: list[str] = []
-        render_cache_status = "not_started"
+        conversion_started_at = time.perf_counter_ns()
         try:
             render_result, render_cache_status = _render_pdf_markdown_result_with_cache(
                 pdf_path,
@@ -1064,17 +1060,16 @@ def pdf_fetch_result_from_bytes(
                 asset_output_dir=asset_output_dir,
                 source_url=final_url or source_url,
             )
-        except PdfFetchFailure:
-            render_cache_status = "failed"
-            if not allow_pdf_only:
-                raise
-            render_result = PdfMarkdownRenderResult(markdown_text="", assets=[])
-            warnings.append(PDF_ONLY_MARKDOWN_WARNING)
         except Exception:
             render_cache_status = "failed"
             if not allow_pdf_only:
                 raise
-            render_result = PdfMarkdownRenderResult(markdown_text="", assets=[])
+            render_result = PdfMarkdownRenderResult(
+                markdown_text="",
+                conversion_ms=round(
+                    (time.perf_counter_ns() - conversion_started_at) / 1_000_000, 3
+                ),
+            )
             warnings.append(PDF_ONLY_MARKDOWN_WARNING)
         markdown_text = render_result.markdown_text
         if not normalize_text(markdown_text):
@@ -1097,6 +1092,8 @@ def pdf_fetch_result_from_bytes(
             assets=[dict(item) for item in render_result.assets],
             warnings=warnings,
             diagnostics={
+                "bytes_transport": bytes_transport,
+                "final_url": final_url,
                 "pdf_sha256": pdf_sha256,
                 "pdf_bytes": pdf_size,
                 "pdf_pages": page_count,
@@ -1109,6 +1106,7 @@ def pdf_fetch_result_from_bytes(
                     }
                 ),
                 "pdf_markdown_cache": {"status": render_cache_status},
+                "conversion_ms": render_result.conversion_ms,
                 "metadata": {
                     key: identity_evidence[key]
                     for key in ("title", "authors")
@@ -1116,3 +1114,47 @@ def pdf_fetch_result_from_bytes(
                 },
             },
         )
+
+
+def _render_pdf_in_subprocess(
+    pdf_path: Path, *, image_dir: Path | None = None, mode: str = "default"
+) -> str:
+    with tempfile.TemporaryDirectory(prefix="paper-fetch-converter-") as directory:
+        result_path = Path(directory) / "result.json"
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "paper_fetch.providers._pdf_worker",
+                mode,
+                str(pdf_path.resolve()),
+                str(image_dir.resolve()) if image_dir is not None else "",
+                str(result_path),
+            ],
+            capture_output=True,
+        )
+        logger = logging.getLogger(__name__)
+        for stream in (process.stdout, process.stderr):
+            if stream:
+                logger.debug(
+                    "PDF converter: %s", stream.decode("utf-8", errors="replace")
+                )
+        if not result_path.is_file():
+            raise PdfFetchFailure(
+                "pdf_conversion_failed",
+                f"PDF converter exited with status {process.returncode}.",
+            )
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        if "error" in result:
+            raise PdfFetchFailure(result["kind"], result["error"])
+        return result["markdown"]
+
+
+def _render_default_pdf_markdown(
+    pdf_path: Path, *, image_dir: Path | None = None
+) -> str:
+    return _render_pdf_in_subprocess(pdf_path, image_dir=image_dir)
+
+
+def _render_transparent_pdf_markdown(pdf_path: Path) -> str:
+    return _render_pdf_in_subprocess(pdf_path, mode="transparent")

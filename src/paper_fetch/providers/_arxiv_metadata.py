@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import copy
+import re
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, cast
-from collections.abc import Mapping, Sequence
-import re
 
 from ..arxiv_id import (
     arxiv_id_from_doi,
@@ -21,6 +21,7 @@ from ..extraction.html.semantics import SECTION_HEADING_PATTERN
 from ..failure import FailureDiagnostics
 from ..http import PDF_MIME_TYPE
 from ..metadata.types import MetadataMergeRule, ProviderMetadata, merge_metadata_layers
+from ..publication_dates import normalize_publication_dates, publication_date
 from ..publisher_identity import validate_extracted_identity
 from ..reason_codes import IDENTITY_MISMATCH, NO_RESULT, NOT_SUPPORTED
 from ..utils import dedupe_authors, normalize_text
@@ -54,7 +55,6 @@ _ARXIV_SCALAR_KEYS = (
     "external_doi",
     "title",
     "abstract",
-    "published",
     "updated",
     "journal_title",
     "publisher",
@@ -178,7 +178,11 @@ def metadata_from_arxiv_result(
         "title": normalize_text(getattr(result, "title", "")) or None,
         "authors": _result_authors(result),
         "abstract": normalize_text(getattr(result, "summary", "")) or None,
-        "published": _datetime_to_date(getattr(result, "published", None)),
+        "publication_dates": publication_date(
+            "issued",
+            _datetime_to_date(getattr(result, "published", None)),
+            "arxiv:published",
+        ),
         "updated": _datetime_to_date(getattr(result, "updated", None)),
         "journal_title": "arXiv",
         "publisher": "arXiv",
@@ -329,7 +333,11 @@ def _extract_arxiv_watermark_metadata(root: Any) -> dict[str, Any]:
         return {
             "arxiv_id": arxiv_id,
             "primary_category": primary_category or None,
-            "published": _arxiv_date_to_iso(match.group("date")),
+            "publication_dates": publication_date(
+                "unspecified",
+                _arxiv_date_to_iso(match.group("date")),
+                "arxiv:watermark",
+            ),
         }
     return {}
 
@@ -391,8 +399,13 @@ def _extract_arxiv_html_frontmatter(
         html_metadata["authors"] = authors
     if abstract:
         html_metadata["abstract"] = abstract
-    if watermark_metadata.get("published"):
-        html_metadata["published"] = watermark_metadata["published"]
+    if watermark_metadata.get("publication_dates"):
+        html_metadata["publication_dates"] = normalize_publication_dates(
+            [
+                *(html_metadata.get("publication_dates") or []),
+                *watermark_metadata["publication_dates"],
+            ]
+        )
     if watermark_metadata.get("primary_category"):
         html_metadata["primary_category"] = watermark_metadata["primary_category"]
         html_metadata["categories"] = [watermark_metadata["primary_category"]]

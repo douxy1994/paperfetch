@@ -7,7 +7,7 @@
 #endif
 
 #ifndef AppVersion
-#define AppVersion "7.4.2"
+#define AppVersion "8.2.0"
 #endif
 
 #ifndef OutputDir
@@ -97,7 +97,7 @@ begin
   OptionalPage := CreateInputQueryPage(wpInstalling,
     'Optional configuration', 'Core installation is complete. Optional image tool installs default to off.',
     'Blank credentials preserve existing values in {app}\offline.env. Inputs are hidden.' + #13#10 +
-    'Restart running hosts/MCP afterwards. Browser preparation runs automatically and may download components.');
+    'Restart running hosts afterwards. Browser preparation runs automatically and may download components.');
   OptionalPage.Add('Elsevier API Key (https://dev.elsevier.com/):', True);
   OptionalPage.Add('Wiley TDM Token:', True);
   OptionalToolsPage := CreateCustomPage(OptionalPage.ID, 'Optional tools',
@@ -407,7 +407,7 @@ function BrowserPreparationCommand: String;
 begin
   Result := '"' + ExpandConstant('{app}\runtime\python.exe') +
     '" -X utf8 -m paper_fetch.offline_setup --install-root "' + ExpandConstant('{app}') +
-    '" --env-file "' + ExpandConstant('{app}\offline.env') + '" --prepare-browsers all';
+    '" --env-file "' + ExpandConstant('{app}\offline.env') + '" --prepare-browsers';
 end;
 
 function BrowserPreparationReady(Text: String): Boolean;
@@ -428,7 +428,7 @@ begin
   BrowserPreparationResult := 'Browser preparation: skipped';
   if SkipBrowserPrepare then exit;
   Params := '-X utf8 -m paper_fetch.offline_setup --install-root "' + ExpandConstant('{app}') +
-    '" --prepare-browsers all --non-interactive --result "' + ResultPath + '"';
+    '" --prepare-browsers --non-interactive --result "' + ResultPath + '"';
   WindowMode := SW_SHOW;
   if WizardSilent then WindowMode := SW_HIDE;
   if not WizardSilent then OptionalProgress.Show;
@@ -505,6 +505,6 @@ begin
     if OptionalResult <> '' then
       WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
         'Optional configuration results: ' + ExpandConstant('{app}\optional-setup-results.txt') + #13#10 +
-        'Restart running hosts/MCP to reload configuration.';
+        'Restart running hosts to reload configuration.';
   end;
 end;

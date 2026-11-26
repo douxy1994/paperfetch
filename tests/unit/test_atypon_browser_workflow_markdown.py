@@ -1,7 +1,10 @@
 from __future__ import annotations
+
 import unittest
+
 import pytest
 from bs4 import BeautifulSoup
+
 from paper_fetch.providers._html_references import extract_numbered_references_from_html
 from paper_fetch.providers.atypon_browser_workflow import (
     extract_atypon_browser_workflow_markdown,
@@ -10,9 +13,8 @@ from paper_fetch.providers.atypon_browser_workflow import (
     normalization as atypon_browser_workflow_normalization,
 )
 from tests.golden_criteria import golden_criteria_asset
-from tests.provider_benchmark_samples import provider_benchmark_sample
 from tests.paths import FIXTURE_DIR
-
+from tests.provider_benchmark_samples import provider_benchmark_sample
 
 SCIENCE_SAMPLE = provider_benchmark_sample("science")
 WILEY_SAMPLE = provider_benchmark_sample("wiley")
@@ -857,7 +859,10 @@ class AtyponBrowserWorkflowMarkdownTests(unittest.TestCase):
             metadata={"doi": "10.1111/test-author-year-regression"},
         )
 
-        self.assertIn("Zhu et al. ([2016](#gcb-test-bib-0059))", markdown)
+        self.assertIn(
+            "Zhu et al. ([2016](https://onlinelibrary.wiley.com/doi/full/10.1111/test-author-year-regression#gcb-test-bib-0059))",
+            markdown,
+        )
         self.assertNotIn("<sup>2016</sup>", markdown)
 
 

@@ -1,10 +1,10 @@
 """Live Science bibliography and local body image acceptance in both modes."""
 
-from functools import wraps
-from dataclasses import replace
 import json
 import os
 import time
+from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 
 import pytest
@@ -17,10 +17,11 @@ from paper_fetch.providers import browser_runtime
 from paper_fetch.providers.science import ScienceClient
 from paper_fetch.runtime import RuntimeContext
 from paper_fetch.service import FetchStrategy, fetch_paper
+from paper_fetch.tracing import trace_event
 from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
 from paper_fetch.workflow.types import PaperFetchFailure
 from tests.live._runtime_env import build_isolated_live_env
-
+from tests.support.trace import trace_facts
 
 DOI = "10.1126/science.ady3136"
 
@@ -106,7 +107,7 @@ def test_science_complete_references_and_body_images(
                     "status": exc.status,
                     "reason": exc.reason,
                     "details": exc.details,
-                    "source_trail": exc.source_trail,
+                    "events": exc.trace,
                 },
             )
             raise
@@ -148,7 +149,9 @@ def test_science_complete_references_and_body_images(
             asset.path and Path(asset.path).stat().st_size > 0 for asset in images
         )
         assert "reference_targets_missing" not in article.quality.flags
-        assert "fulltext:science_html_ok" in article.quality.source_trail
+        assert trace_facts(
+            trace_event("fulltext", "science_html", "ok")
+        ) in trace_facts(article.trace)
         assert acceptance.overall == "complete", acceptance.to_json()
         assert browser_traces
         terminal = {"status": "complete", "reason_code": "accepted"}

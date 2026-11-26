@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from paper_fetch.models import FetchEnvelope, RenderOptions
+from paper_fetch.models import FetchEnvelope, Quality, RenderOptions
 from paper_fetch.models.markdown import iter_markdown_images
 from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
 from paper_fetch.providers.plos import PlosClient
@@ -79,7 +79,10 @@ def test_plos_same_endpoint_formulas_keep_exact_identity_with_partial_download(
         saved = rewrite_markdown_asset_links(
             markdown,
             FetchEnvelope(
-                doi=DOI, source=article.source, article=article, has_fulltext=True
+                doi=DOI,
+                source=article.source,
+                article=article,
+                quality=Quality(has_fulltext=True),
             ),
             target_path=tmp_path / "article.md",
             render=RenderOptions(asset_profile=profile),
@@ -105,11 +108,14 @@ def test_plos_same_endpoint_formulas_keep_exact_identity_with_partial_download(
         )
         acceptance = evaluate_fetch_acceptance(
             FetchEnvelope(
-                doi=DOI, source=article.source, article=article, has_fulltext=False
+                doi=DOI,
+                source=article.source,
+                article=article,
+                quality=Quality(has_fulltext=False),
             ),
             asset_profile="body",
             require_local_body_assets=True,
         )
-        assert acceptance.asset.body_discovered == 2
-        assert acceptance.asset.body_local == 0
+        assert acceptance.asset.discovered == 2
+        assert acceptance.asset.local == 0
         assert not acceptance.asset.local_body_assets_satisfied

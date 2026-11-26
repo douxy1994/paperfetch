@@ -1,10 +1,10 @@
-"""Request ownership and logical-result fan-out shared by CLI and MCP batches."""
+"""Request ownership and logical-result fan-out shared by CLI batches."""
 
 from __future__ import annotations
 
 import copy
-from contextlib import suppress
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any, Generic, TypeVar
 

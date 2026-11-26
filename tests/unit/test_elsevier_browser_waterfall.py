@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from paper_fetch import browser_runtime_policy as selection
 from paper_fetch.http import RequestFailure
 from paper_fetch.providers import elsevier
 from paper_fetch.providers.base import (
@@ -13,11 +14,11 @@ from paper_fetch.providers.base import (
     ProviderFailure,
     RawFulltextPayload,
 )
-from paper_fetch.providers.browser_runtime import selection
 from paper_fetch.providers.browser_workflow.profile import (
     BrowserWorkflowBootstrapResult,
 )
 from paper_fetch.quality.access_boundary import confirmed_paywall, paywall_failure
+from tests.support.transport import configure_stream_transport
 
 DOI = "10.1016/example"
 META = {"doi": DOI, "pii": "S016819232400090X", "title": "Example"}
@@ -127,6 +128,7 @@ def test_missing_key_skips_both_api_stages(monkeypatch):
 @pytest.mark.parametrize("status", [200, 403])
 def test_api_not_entitled_continues_to_html(monkeypatch, status):
     transport = Mock()
+    configure_stream_transport(transport)
     body = b'{"service-error":{"status":{"statusCode":"NOT_ENTITLED"}}}'
     if status == 403:
         transport.request.side_effect = RequestFailure(403, "denied", body=body)
@@ -172,6 +174,7 @@ def test_html_confirmed_paywall_is_terminal(monkeypatch):
 def test_macos_keeps_elsevier_browser_stages(monkeypatch, tmp_path):
     import platform
     import sys
+
     from paper_fetch.providers.browser_runtime.api import load_runtime_config
 
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -180,8 +183,7 @@ def test_macos_keeps_elsevier_browser_stages(monkeypatch, tmp_path):
         {"XDG_DATA_HOME": str(tmp_path)}, provider="elsevier", doi=DOI
     )
     assert selection.selected_backend({}, provider="elsevier") == "byparr"
-    assert config.state_mode == "native"
-    assert config.user_data_dir.name == "elsevier-camoufox"
+    assert (config.profile_dir or config.user_data_dir).name == "elsevier"
 
 
 def test_first_page_api_pdf_is_rejected_before_conversion(monkeypatch):

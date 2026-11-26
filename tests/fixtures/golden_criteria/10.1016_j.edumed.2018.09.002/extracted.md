@@ -6,30 +6,30 @@ source: "elsevier_xml"
 has_fulltext: true
 content_kind: "fulltext"
 has_abstract: true
-token_estimate: 4865
+token_estimate: 4874
 ---
 
 # Simulación de la cesárea perimortem, más allá del «saber qué»
 
-## Abstract
+## Resumen
 
 <a id="elsevier-abst0005"></a>
 
 Introducción La simulación clínica ha sido uno de los principales avances en la didáctica para la formación de profesionales de la salud. Diferentes autores identifican la necesidad del fortalecimiento de las *habilidades* en el recurso humano, entendidas estas como la transferencia del conocimiento en escenarios reales o simulados; además, muestran a través de la evidencia científica y desde una postura crítica la necesidad de avanzar más allá de la *capacidad*.
 
-#### Objetivo
+### Objetivo
 
 <a id="elsevier-abst0010"></a>
 
 Valorar el desarrollo de pensamiento crítico a partir de la simulación clínica de la cesárea *perimortem* en cada una de sus etapas (diagnóstico, intervención y reflexión).
 
-#### Materiales y métodos
+### Materiales y métodos
 
 <a id="elsevier-abst0015"></a>
 
 Estudio cualitativo comprensivo. Se diseña una rúbrica y se aplica a un equipo de respuesta de un hospital de tercer nivel de la ciudad de Manizales (Colombia), con el fin de valorar el desarrollo del pensamiento crítico. A partir de la observación y el uso del *debriefing*, se identificaron los niveles bajo, medio y alto de la competencia del equipo (23 personas del equipo de salud).
 
-#### Resultados
+### Resultados
 
 <a id="elsevier-abst0020"></a>
 
@@ -37,25 +37,25 @@ Se identifica que el nivel de pensamiento crítico se encuentra entre «alto» y
 
 ## Abstract
 
-#### Introduction
+### Introduction
 
 <a id="elsevier-abst0025"></a>
 
 The clinical simulation has become one of the main advances in didactics for training health professionals. The necessity to strengthen skills of health providers has been identified from different perspectives. Skills have been understood as the transfer of knowledge in real or simulated scenarios. Furthermore, using the scientific evidence, they show the necessity to move beyond capacity.
 
-#### Objective
+### Objective
 
 <a id="elsevier-abst0030"></a>
 
 To assess the development of critical thinking based on clinical simulation of a peri-mortem caesarean section in each of its stages (diagnosis, intervention, and debriefing).
 
-#### Material and method
+### Material and method
 
 <a id="elsevier-abst0035"></a>
 
 A comprehensive qualitative study carried out with a pilot scenario designed and applied to a response team of a high complexity hospital in the city of Manizales, Colombia. Different levels of technical competences were identified based on the evaluation of the scenario and the use of debriefing (23 people of the health team).
 
-#### Results
+### Results
 
 <a id="elsevier-abst0040"></a>
 
@@ -71,9 +71,9 @@ Una vez identificado el paro cardiorrespiratorio, es necesario empezar las manio
 
 Se procede a la cesárea *perimortem* si no existe retorno de la circulación espontánea. Es recomendable que el niño nazca un minuto después de haber dado inicio a la cirugía. Muchos autores recomiendan la incisión infraumbilical, lo cual permite un acceso más rápido a la cavidad abdominal: proponen dejarlo a elección del médico. No se recomienda perder tiempo en la auscultación de los latidos fetales porque esto retrasa el procedimiento. Cuando la condición de la madre es evidentemente no viable (por ejemplo, casos de traumatismo), se podrá realizar sin esperar los 4 a 5 min<sup>3,5</sup> ([fig. 1](#elsevier-fig0005) ).
 
-![Figure](https://api.elsevier.com/content/object/eid/1-s2.0-S1575181318302614-gr1_lrg.jpg?httpAccept=%2A%2F%2A)
+![Figura 1](https://api.elsevier.com/content/object/eid/1-s2.0-S1575181318302614-gr1_lrg.jpg?httpAccept=%2A%2F%2A)
 
-<a id="elsevier-fig0005"></a> Protocolo de parto *perimortem.* Fuente: Sáenz Madrigal[<sup>6</sup>](#elsevier-bib0145).
+**Figura 1.** <a id="elsevier-fig0005"></a> Protocolo de parto *perimortem.* Fuente: Sáenz Madrigal[<sup>6</sup>](#elsevier-bib0145).
 
 Como se ha observado, realizar las maniobras de RCP y la cesárea *perimortem* requiere de conocimientos y habilidades. Frente a la poca ocurrencia de paro cardiorrespiratorio y la necesidad de entrenamiento de los equipos de salud, la simulación es la principal herramienta para disminuir los errores, entre ellos, el retraso de la activación del equipo neonatal. Esta mejora se traduce en rapidez y en el aumento de la tasa de partos exitosos<sup>7-9</sup>.
 
@@ -125,9 +125,9 @@ Fuente: Elaboración propia.
 
 Se analizó el nivel de pensamiento crítico (alto, medio y bajo) (Facione y Olivares) en las respectivas etapas planteadas en el proceso de simulación clínica[<sup>11</sup>](#elsevier-bib0170) ([fig. 2](#elsevier-fig0010) ).
 
-![Figure](https://api.elsevier.com/content/object/eid/1-s2.0-S1575181318302614-gr2_lrg.jpg?httpAccept=%2A%2F%2A)
+![Figura 2](https://api.elsevier.com/content/object/eid/1-s2.0-S1575181318302614-gr2_lrg.jpg?httpAccept=%2A%2F%2A)
 
-<a id="elsevier-fig0010"></a> Niveles de pensamiento crítico en el diagnóstico, intervención y reflexión. Fuente: Tomado de Valencia Castro[<sup>11</sup>](#elsevier-bib0170).
+**Figura 2.** <a id="elsevier-fig0010"></a> Niveles de pensamiento crítico en el diagnóstico, intervención y reflexión. Fuente: Tomado de Valencia Castro[<sup>11</sup>](#elsevier-bib0170).
 
 ### Diagnóstico clínico
 
@@ -155,9 +155,9 @@ Los participantes señalan las dificultades de desarrollar el procedimiento fuer
 
 Según la rúbrica aplicada y los resultados obtenidos, se identifica de manera general que la fortaleza desde los niveles de pensamiento crítico está centrada en la intervención. Los participantes lograron interpretar y aplicar los protocolos con reflexiones constantes alrededor de las guías. Finalmente, se concluye que el nivel más bajo de pensamiento crítico se da en la reflexión: se dificulta de manera significativa reconocer los errores ([fig. 3](#elsevier-fig0015) ).
 
-![Figure](https://api.elsevier.com/content/object/eid/1-s2.0-S1575181318302614-gr3_lrg.jpg?httpAccept=%2A%2F%2A)
+![Figura 3](https://api.elsevier.com/content/object/eid/1-s2.0-S1575181318302614-gr3_lrg.jpg?httpAccept=%2A%2F%2A)
 
-<a id="elsevier-fig0015"></a> Integración de pensamiento crítico en la simulación clínica. Fuente: Elaboración propia.
+**Figura 3.** <a id="elsevier-fig0015"></a> Integración de pensamiento crítico en la simulación clínica. Fuente: Elaboración propia.
 
 ## Discusión
 

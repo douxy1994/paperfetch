@@ -1,5 +1,8 @@
 from __future__ import annotations
+
+from paper_fetch.providers.browser_runtime.types import BrowserWarmResult
 from tests.support._atypon_browser_workflow_provider_support import *
+
 # ruff: noqa: F403,F405
 
 
@@ -64,7 +67,15 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
                 + ("Body text " * 120),
                 browser_context_seed=initial_seed,
             )
-            mocked_warm = mock.Mock(return_value=refreshed_seed)
+            mocked_warm = mock.Mock(
+                return_value=BrowserWarmResult(
+                    seed=refreshed_seed,
+                    changed=True,
+                    accepted=True,
+                    status=200,
+                    reason="refreshed",
+                )
+            )
             mocked_builder = mock.Mock(
                 side_effect=[failing_fetcher, successful_fetcher]
             )
@@ -154,7 +165,15 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
 
         with tempfile.TemporaryDirectory() as tmpdir:
             runtime = self._runtime_config(tmpdir, "science", doi)
-            mocked_warm = mock.Mock(return_value={"browser_final_url": article_url})
+            mocked_warm = mock.Mock(
+                return_value=BrowserWarmResult(
+                    seed={"browser_final_url": article_url},
+                    changed=True,
+                    accepted=True,
+                    status=200,
+                    reason="refreshed",
+                )
+            )
             supplementary_results = iter([supplementary_failure, supplementary_success])
             mocked_download_assets = mock.Mock(
                 side_effect=lambda kind, *_args, **_kwargs: (
@@ -247,7 +266,7 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
             "url": "https://example.test/supplement.docx",
             "section": "supplementary",
         }
-        probe_body_result = {
+        initial_body_result = {
             "assets": [
                 {
                     "kind": "figure",
@@ -258,10 +277,6 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
                     "section": "body",
                 }
             ],
-            "asset_failures": [],
-        }
-        initial_body_result = {
-            "assets": [],
             "asset_failures": [
                 {
                     "kind": "figure",
@@ -302,10 +317,16 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
 
         with tempfile.TemporaryDirectory() as tmpdir:
             runtime = self._runtime_config(tmpdir, "science", doi)
-            mocked_warm = mock.Mock(return_value={"browser_final_url": article_url})
-            body_results = iter(
-                [probe_body_result, initial_body_result, retry_body_result]
+            mocked_warm = mock.Mock(
+                return_value=BrowserWarmResult(
+                    seed={"browser_final_url": article_url},
+                    changed=True,
+                    accepted=True,
+                    status=200,
+                    reason="refreshed",
+                )
             )
+            body_results = iter([initial_body_result, retry_body_result])
             mocked_download_assets = mock.Mock(
                 side_effect=lambda kind, *_args, **_kwargs: (
                     next(body_results)
@@ -349,7 +370,7 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
                 asset_profile="all",
             )
 
-        mocked_warm.assert_not_called()
+        mocked_warm.assert_called_once()
         figure_calls = [
             call
             for call in mocked_download_assets.call_args_list
@@ -360,10 +381,11 @@ class AtyponBrowserWorkflowProviderRetryTests(AtyponBrowserWorkflowProviderTestC
             for call in mocked_download_assets.call_args_list
             if call.args[0] is html_assets.SUPPLEMENTARY_KIND
         ]
-        self.assertEqual(len(figure_calls), 3)
-        self.assertEqual(figure_calls[0].kwargs["assets"], [first_figure])
+        self.assertEqual(len(figure_calls), 2)
+        self.assertEqual(
+            figure_calls[0].kwargs["assets"], [first_figure, second_figure]
+        )
         self.assertEqual(figure_calls[1].kwargs["assets"], [second_figure])
-        self.assertEqual(figure_calls[2].kwargs["assets"], [second_figure])
         self.assertEqual(len(supplementary_calls), 1)
         self.assertEqual(supplementary_calls[0].kwargs["assets"], [supplementary_asset])
         self.assertEqual(

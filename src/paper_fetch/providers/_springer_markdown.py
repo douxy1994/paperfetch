@@ -3,27 +3,30 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
-from ..extraction.html.parsing import choose_parser
 
 from ..extraction.html._runtime import clean_markdown
 from ..extraction.html.figure_links import inject_inline_figure_links
+from ..extraction.html.parsing import choose_parser
 from ..extraction.html.renderer import render_html_markdown
-from .html_springer_nature import extract_springer_nature_markdown
+from ._html_references import (
+    _reference_doi,
+    _reference_text,
+    _reference_year,
+    extract_numbered_references_from_soup,
+)
 from ._springer_assets import extract_figure_assets
 from ._springer_authors import extract_authors
 from ._springer_dom import (
     _clean_springer_preview_markdown,
-    _remove_springer_ai_alt_disclaimers as _remove_springer_ai_alt_disclaimers,
     extract_html_extraction_sidecars,
 )
-from ._html_references import (
-    extract_numbered_references_from_soup,
-    _reference_text,
-    _reference_doi,
-    _reference_year,
+from ._springer_dom import (
+    _remove_springer_ai_alt_disclaimers as _remove_springer_ai_alt_disclaimers,
 )
+from .html_springer_nature import extract_springer_nature_markdown
 
 
 def extract_article_markdown(cleaned_html: str, source_url: str) -> str:
@@ -91,6 +94,21 @@ def extract_html_payload(
     *,
     title: str | None = None,
 ) -> dict[str, Any]:
+    parsed_url = urlsplit(source_url)
+    if (
+        parsed_url.hostname in {"nature.com", "www.nature.com"}
+        and "error=cookies_not_supported" in parsed_url.query
+    ):
+        canonical = BeautifulSoup(html_text, choose_parser()).select_one(
+            "link[rel~=canonical][href]"
+        )
+        if canonical:
+            target = urlsplit(urljoin(source_url, str(canonical["href"])))
+            if (
+                target.hostname == parsed_url.hostname
+                and target.path == parsed_url.path
+            ):
+                source_url = target.geturl()
     extraction_sidecars = extract_html_extraction_sidecars(
         html_text, source_url, title=title
     )
@@ -99,6 +117,10 @@ def extract_html_payload(
     )
     extracted_authors = extract_authors(html_text)
     reference_soup = BeautifulSoup(html_text, choose_parser())
+    for anchor in reference_soup.select("a[href]"):
+        href = str(anchor["href"])
+        if href.startswith(("/", "./", "../")):
+            anchor["href"] = urljoin(source_url, href)
     extracted_references = extract_numbered_references_from_soup(reference_soup)
     if not extracted_references:
         # Springer Classic uses an unnumbered author-date bibliography. Preserve

@@ -1,154 +1,49 @@
-# Tool Contract
+# 工具契约
 
-仅查当前需要的参数或返回字段。任务参数组合与落盘影响见[预设](presets.md)，验收与报告见[统一验收](acceptance.md)；下列运行时默认值不能替代任务预设。
+CLI 入口为 `paper-fetch`，命令包括 fetch、lookup、resolve、check、fetch-assets、doctor、auth、browser-preflight 和 update。
 
-## MCP Tools
+## 文件回执
 
-### 标题解析
+默认及文件输出的 stdout 每篇一行 JSON，独立契约 `contract="paper-fetch/receipt"`、`schema_version=2`。同一份回执在正文产物与 manifest 落盘后原子写入 `.paper-fetch-results/<run_id>/<index>/receipt.json`，覆盖成功、失败和协作取消。回执包含以下字段。
 
-`resolve_paper(query | title, authors, year)` 规范化 DOI、URL 或标题并暴露歧义。标题先解析成 DOI 或落地页再抓取。`acceptance.identity="resolved"` 要求 DOI，或同时 verified、unique 的 canonical landing identity；标题和 publisher domain 本身不能证明唯一身份。
+- 原始 `index/query`、规范 `identity/doi`、生命周期 `status` 和与退出码判断一致的 `target_satisfied`。
+- `error`：无异常为 null；有异常时含 status、reason、provider、route、stage、http_status、retryable，沿用脱敏。
+- `acceptance` 七分面摘要、`content_kind`、`source/acquisition`。
+- 绝对 `body_path`、`section_index_path`、`manifest_path`、`diagnostic_paths`、`image_index_path`、`output_paths`。
+- `truncated` 与 `fallback_codes/warning_codes/failure_codes`。
 
-### 单篇抓取
+原因码稳定去重并包含资产验收的 issue/failure codes，例如 `asset_not_archived`。
 
-`fetch_paper(...)` 正文成功响应含 `schema_version=2`、`status="ok"`、`source`、可空 `acquisition={provider,route,representation,transport,fallback_used}`、紧凑 `acceptance`、溯源信息和 `token_estimate_breakdown={abstract,body,refs}`，按 modes 附带 `article`、`markdown`、`metadata`。
+回执不携带正文、完整 trace 或浏览器凭证。完整验收报告与 trace 在逐篇 schema-v3 manifest（`request` 与 `acceptance`）及诊断文件中。`--manifest` 额外写指定路径；默认 manifest 仍独立保留。批量最终汇总按输入顺序保存。
 
-`save_markdown=true` 时 `article/markdown=null`，保留元数据、验收和诊断字段；单篇响应没有独立保存路径字段。显式指定 `markdown_output_dir`、`markdown_filename` 以确定待检查文件，批量则读取 `output_artifacts`。单篇工具不接受 `concurrency`、`detail`、`content_max_chars` 或 `overwrite`。
+建库以回执或最终 `batch-results.jsonl` 为入口，按 DOI、经验证且唯一的规范 URL、最后按 manifest 路径识别记录；保留实际获取状态。普通目录扫描排除 `.paper-fetch-results` 内部快照，不能把 `body.md` 计作另一篇论文。
 
-### 独立补充材料任务
+`body_path=null` 表示没有交付 Markdown 文件；以实际路径和验收判断结果，不依据请求推断交付。根据本地 reader 实际返回范围续读。
 
-`fetch_paper` / `batch_fetch` 的 `target` 默认为 `paper`，`target="supplementary"` 只获取材料，不执行正文充分性检查、正文组装或正文 PDF fallback。范围由 provider 定义，含明确补充区、Source Data、Extended Data 和多媒体；普通数据仓库链接不自动纳入。正文付费不影响公开材料发现，不支持的来源返回 `not_supported`。正文的 `asset_profile`、引用和 token 选项不影响材料范围。
+`section_index_path` 指向 `sections.json`。其中 `sections` 每项含 `title`、`level`、`start_line`、`end_line`。行号对应 `body_path`，从 1 开始，两端包含；已完成的全文结果均具备经校验的 `body_path` 和 `section_index_path`。
 
-结果含 `target="supplementary"`、`has_fulltext=false`、`article=null`，以及 `supplementary={assets,asset_failures,discovery_complete,identity_verified,source_urls,...}`。Markdown 是材料索引，默认文件名为 `<paper-stem>_supplementary.md`，显式 `markdown_filename` 可覆盖。`no_download=true` 或 artifact 禁止资产写盘时保留发现清单及 `archive_state="not_archived"`。
+## 已有正文查找
 
-紧凑 acceptance 附带 `target="supplementary"`、`content_requested=false`、`content="unavailable"`，按身份、发现、文件及来源验收。只有完整检查且未发现材料时返回 `status="no_result"`。正文和材料请求指纹隔离；材料 `prefer_cache=true` 命中要求发现完整、身份匹配且所需文件仍存在。参数组合见[任务目标](presets.md#任务目标)，结论见[补充材料验收](acceptance.md#补充材料验收)。
+`lookup (--doi DOI | --query-file PATH) --output-dir DIR [--output-dir DIR ...] [--include-legacy]` 只读查找未截断的验收全文。按完成时间从新到旧核对正文与章节索引快照，同一时间按目录传入顺序。单篇命中返回原回执，未命中返回含 DOI 的 `status=not_found` 对象。
 
-### 其它工具入口
+批量按输入顺序返回 JSONL，每条带 `index`。`lookup --query-file` 各项的 `index` 始终为该 DOI 在查询文件中的行号，从 1 开始。无效输入返回 `status=invalid_doi`、原 `query` 和 `doi=null`，有效 DOI 未命中时返回 `status=not_found` 和规范 DOI。全部命中退出 0，任一项未命中或 DOI 无效退出 1，命令参数错误退出 2。
 
-| 工具 | 用途 |
-| --- | --- |
-| `list_cached(download_dir=...)` | 只读浏览当前 scope 的身份已证明条目。 |
-| `get_cached(doi, download_dir=..., detail="full|compact", preferred_only=false, modes=..., strategy=..., include_refs=..., max_tokens=...)` | 已知 DOI 的请求敏感缓存查询，常规用 compact。 |
-| `provider_status(provider=None, group=None, detail="full|compact")` | 本地静态诊断，不访问出版社；已知目标时筛选 provider。 |
-| `browser_preflight(...)` | 真实 HTML 链路预检，参数和状态见下节。 |
-| `batch_resolve(queries, concurrency=1)` | 批量解析身份。 |
-| `batch_check(queries, mode="metadata", concurrency=1)` | 低成本可用性探测，单篇也使用此入口。 |
-| `batch_fetch(queries, concurrency=1, ...)` | 真实批量抓取，默认返回紧凑 manifest/acceptance，不返回完整正文。 |
+所有目录均无现行命中时，`--include-legacy` 按目录顺序检查历史结果。命中返回 `paper-fetch/legacy-lookup`（`schema_version=1`、`status=found`、`acceptance=historical_unverified`），并提供 `source`。v8/v2 sidecar 提供绝对 `sidecar_path`、`sidecar_version` 和 `body_json_pointer=/payload/markdown`。旧 manifest 或带受管 frontmatter 的 Markdown 提供绝对 `body_path`，来自 manifest 时还提供 `manifest_path`。
 
-## Browser Preflight Contract
+## 正文导出
 
-- 只在需要真实页面证据时调用；静态配置问题用 `provider_status` / CLI `doctor`。未传 `provider` 时检查 catalog 中全部 browser provider 的内置样例，诊断已知目标应限定 provider。
-- 参数：`provider=None, test_url=None, timeout_ms=None, browser_user_agent=None, storage_state_path=None, save_storage_state=true, detail="full"`。`test_url` / `storage_state_path` 要求一个显式 provider；URL 必须为无内嵌凭据的 HTTP(S)，`timeout_ms` 为 `1..600000`；非空 `browser_user_agent` 当前被拒绝。
-- 预检自动准备 managed runtime、访问远端页面且可能写 storage-state；不执行 PDF fallback 或自动认证。`save_storage_state=false` 仅关闭 JSON 导出，原生状态目录仍可更新。状态与认证语义见[环境](environment.md#browser-backend-与-storage-state)。
-- 逐 provider 返回 `ready`、`challenge`、`auth_required`、`network_timeout`、`extraction_error`、`runtime_error` 或 `cancelled`。compact 每项只有 `provider/status/reason_code/stage/message/next_action`；full 另含 label、脱敏 URL/title、状态保存与 browser/page diagnostics。顶层含 `pdf_fallback_attempted=false`、`auth_attempted=false` 及状态汇总。
-- 一个 provider 失败不删除其它结果；取消保留已有结果并停止后续调度。支持 progress 的宿主收到开始、逐项和最终通知。读取实际结构化 code，不维护完整错误枚举；`ready` 后继续 fetch，认证需求进入人工 auth，runtime 错误见[运行时准备](environment.md#运行时准备与授权)。
+单篇 `--output -` 按 `--format markdown|json|both` 输出正文；批量不支持 --output。默认目录为保留的临时目录；显式 --output-dir 优先。`--artifact-mode none|markdown-assets|all` 控制 provider 原始文件及资产，不阻止正文、manifest 与诊断交付。
 
-## Cache Query Contract
+## 补图与探测
 
-- `download_dir` 是 cache scope。查询只读当前版本注册索引，核对 DOI、scope、stat/hash，不扫描 loose files、不跨目录搜索、不联网；损坏或版本不匹配按 miss 处理。
-- `get_cached` 默认 `detail="full", preferred_only=false`，返回 entries、preferred 和索引字段；`preferred_only=true` 只保留优选 Markdown/primary entries，`preferred.assets=[]`，entry_summary 仍统计全部已证明条目。
-- compact 不含完整正文、entries、sidecar payload 或资产数组，保留优选条目、内容/验收/资产/warning 摘要、sidecar/request 状态和 SHA-256 fingerprint。`status="hit"` 仅表示有身份已证明的条目；严格请求复用直接消费 `request_satisfied`，后续 fetch 传同一 scope、modes、strategy、include_refs、max_tokens。
-- `cached_request` / `cached_request_fingerprint` 描述所选 sidecar，`requested_request` / `requested_request_fingerprint` 描述当前查询。工具以 DOI + fingerprint 保存变体并判断兼容性；不兼容返回 `request_status="mismatch"`，无需 agent 手算。
-- fingerprint 含摘要化 credential scope，不含 secret 或 state 内容。私有请求可复用 public sidecar；public 不能读 private，不同 private scope 不互通。Browser scope 绑定 provider/backend、状态路径及可信状态摘要；摘要不可信时禁用私有缓存读写。legacy/多 scope 歧义条目不可见。
-- `sidecar.status` 可为 `ready/missing/corrupt/unreadable/version_mismatch/extraction_revision_mismatch/doi_mismatch/invalid_scope` 等；不合格 sidecar 或 `identity_status="no_proven_entries"` 令 `request_satisfied=false`，miss 后正常抓取。compact acceptance 只是当前快照，不承诺满足未传入的未来请求。
+`fetch-assets --manifest PATH` 与 `--query` 互斥。选择器为重复 `--asset-id`、重复 `--asset-url` 或 `--kind {formula,figure,table}` 三者之一。命令从 v3 manifest 复用论文身份和图片索引。
 
-## Error Contract
+Skill 调用 `fetch-assets` 时显式传 `--compact`。stdout 的单行 JSON 包括 `schema_version=1`、`contract=paper-fetch/asset-receipt`、`doi`、`status`、`results` 和 `details_path`。成功项包含 `status=ok`、`asset_id` 和绝对 `path`，有 `body_positions` 时还包含 `kind` 和去重、升序的 `lines`。失败项包含 `status=failed`、`asset_id` 或未匹配的 `selector`，以及 `reason`。命令级错误提供脱敏的 `status` 和简短 `reason`，`results` 为空。普通调用直接输出详细 JSON。
 
-- `ambiguous`：从 `candidates` 读取候选。
-- `no_access`：缺少凭证、entitlement 或访问上下文。
-- `rate_limited`：读取 `retry_after_seconds` / cooldown 及 provider lane。
-- 其它失败：读取 `status/reason` 及存在的 `code/error_category/http_status`。
+`details_path` 指向同次调用原子保存的脱敏明细，含图注和逐项诊断。`formula`、`figure`、`table` 的完整 `body_positions` 见 `images.json` 和下载明细，`line`、`column` 均从 1 开始。明细随显式输出目录或本次保留的临时目录存放。明细写入失败时该字段为 `null`，stderr 给出提示，仍按回执交付实际下载结果。
 
-CLI runtime fetch 退出码为 `ambiguous=2`、`no_access=3`、`rate_limited=4`；argparse/参数校验也可 exit 2，应结合结构化字段区分。暂停见[工作流](workflow.md#blocking-白名单)，重试见[失败处理](failure-handling.md)。
+`resolve` 和 `check` 均接受 `--query` 或 `--query-file`，stdout 始终为 JSONL。当前 `--progress {auto,text,jsonl,none}` 只做参数解析。`check` 只探测。歧义时根据候选消歧后重试。
 
-## 输入与返回契约
+## 退出码
 
-- 九个工具返回带 `schema_version=2` 的 structured payload；`tools/list` 不发布协议级 `outputSchema`。
-- 输入枚举：`modes=article|markdown|metadata`、`include_refs=none|top10|all`、`strategy.asset_profile=none|body|all`、`artifact_mode=markdown-assets|all|none`、cache `detail=full|compact`。以当前工具公开 schema 为准。
-- batch `queries` 为 `1..50` 项，`concurrency` 为 `1..8`、默认 `1`。输入对象及嵌套 strategy/budget 拒绝未知字段；字符串枚举去空白和规范大小写不放宽值域。
-
-## Batch Probe Contract
-
-- `batch_check` 的 mode 仅支持 `"metadata"`（默认）。`probe_state=likely_yes|unknown` 是可用性信号，不是已取得正文；单篇传 `queries=[query]`，读 `results[0]`。
-- 顶层含 `mode/results/aborted/abort_reason/progress`。成功项 `likely_has_fulltext` 仅在 likely_yes 时为 true，否则 null；`has_fulltext/content_kind/has_abstract/source/acquisition/token_estimate/token_estimate_breakdown=null`，`source_trail/trace=[]`。
-- `batch_resolve` / `batch_check` 的 results 与输入等长并保持顺序；每项有稳定 1-based `index/query/status/error/provider_lane`，歧义候选在逐项 error。progress 区分 `terminal/completed/not_scheduled`；错误、取消和未调度项不计作完成。
-- 调度采用解析后的 provider lane；同批规范 DOI 相同的检查执行一次再映射回全部输入。更大批量遵循[分块规则](presets.md#批量分块与证据等级)，限流和重试遵循[失败处理](failure-handling.md)。
-
-仅探测按[探测核对](acceptance.md#探测核对与报告)完成。用户要求真实批量正文获取检查时可用 `batch_fetch`，以 acceptance 判断获取结果；无需论文落盘的组合为：
-
-```python
-batch_fetch(
-    queries=[...],
-    concurrency=4,
-    modes=["article"],
-    include_refs="all",
-    max_tokens="full_text",
-    detail="compact",
-    save_markdown=False,
-    no_download=True,
-    prefer_cache=False,
-    artifact_mode="none",
-    strategy={"asset_profile": "none"},
-)
-```
-
-不传 `batch_results`。上述 compact 不交付阅读正文；完整阅读用[单篇阅读预设](presets.md#1-临时阅读)或读合格文件。
-
-## Batch Fetch Contract
-
-- 输入沿用单篇的 target、modes、strategy、渲染、cache、artifact、Markdown 和 download_dir 语义；多条输入不能共用一个 markdown_filename。
-- 默认 `detail="compact"`。逐项含 index/query、attempt、完成序号、run/record ID、request fingerprint、DOI/source/acquisition、acceptance、error、warning/code 摘要及 output_artifacts。快照有 path/kind/size/SHA-256，route/failure_code 不可用时为 null。results 按输入 index，completion_order 保留实际完成顺序。
-- `detail="bounded", content_max_chars=N` 返回 Markdown 片段；`N` 是整批共享的 `1..100000` 字符上限（默认 `20000`）。检查逐项 content_truncated/content_available_chars/content_returned_chars；compact 无正文，bounded 不保证完整阅读。
-- 可选 `batch_results=<path>` 在整批结束后按输入顺序原子写最终 schema-v2 JSONL，每项一条 terminal record；文件已存在时默认拒绝，`overwrite=true` 允许替换。它不提供 journal 或恢复语义。
-- 同 provider/resource lane 限流只停止该 lane 的新项。`continue_on_error=true` 默认继续其它目标，false 停止新的全批提交。支持 progress/cancel；取消保留已完成产物及 cancelled/not-scheduled 结果，取消提交边界后的 worker 不再提交文件。
-- Resolve 后以规范 DOI 去重当前批次的 DOI/URL/title aliases，再按原 index/query fan-out；不同请求不共享执行。归档与 cache 参数组合见[落盘矩阵](presets.md#mcp-输出落盘矩阵)。
-
-## 运行时默认值（不是任务预设）
-
-| 参数 | 默认值 |
-| --- | --- |
-| `target` | `"paper"` |
-| `modes` | `["article", "markdown"]` |
-| `strategy.asset_profile` | `null` |
-| `strategy.require_local_body_assets` | `false` |
-| `strategy.require_full_size_body_assets` | `false` |
-| `strategy.allow_metadata_only_fallback` | `true` |
-| `include_refs` | `null` |
-| `max_tokens` | `"full_text"` |
-| `prefer_cache` | `false` |
-| `no_download` | `false` |
-| `save_markdown` | `false` |
-| `artifact_mode` | `"markdown-assets"` |
-| `markdown_output_dir` | `null` |
-| `markdown_filename` | `null` |
-
-`strategy.asset_profile=null` 使用最终 provider route 的默认范围；显式 none 禁用正文任务的资产解析和下载。`include_refs=null` 在 full_text 时等同 all，正整数 max_tokens 时等同 top10。
-
-## Fetch Notes
-
-- 写盘为原子提交，但多种产物不是跨文件事务。CLI 和 batch_fetch 提供覆盖开关；单篇 fetch_paper 不暴露 overwrite，保存 Markdown 使用覆盖写入。因此调用前须检查已有成果和适用覆盖授权，不能假定单篇工具会拒绝覆盖。
-- `prefer_cache=true` 对已含 DOI 的输入先无网络规范化和请求/credential scope 匹配，miss 后进入 resolver/provider enrichment；标题仍需先解析。
-- download_dir 同时是下载目录及 cache scope；未指定 markdown_output_dir 时也作为 Markdown 输出目录。缓存条目不暴露为 MCP resource。实际写盘组合见[预设](presets.md#mcp-输出落盘矩阵)。
-- `body|all` 共用每篇资产预算：单文件 32 MiB、累计 256 MiB、64,000,000 像素、并发最多 4 且受 route cap 限制；普通 provider 默认不限文件数，arXiv source archive 最多 128 个 regular member。不拆调用规避预算，失败读取 asset_failures 中结构化 reason。
-- direct 401/403 最多进入一次 browser-byte recovery，仍受 MIME、字节、像素、预算、安全发布和取消检查。下载策略逐跳检查 HTTP(S)、标准端口、公网 DNS、userinfo、HTTPS downgrade 和跨域敏感头；catalog host 声明不是访问授权或下载 allowlist。
-- `require_local_body_assets=true` 要求正文逻辑资产全部本地化；`require_full_size_body_assets=true` 隐含 local 并拒绝 preview。仅对 body|all 生效，进入请求指纹；未满足降低 asset/overall，不抹去已取得正文。
-- body|all 可附带关键本地图像 ImageContent；save_markdown=true 不返回 inline image。可选 strategy.inline_image_budget={max_images,max_bytes_per_image,max_total_bytes} 默认 3 张、每张 2 MiB、总计 8 MiB；任一最终值为 0 禁用。
-- 资产字段含 render_state/download_tier/preview_accepted/content_type/downloaded_bytes/width/height；恢复时还可含 browser_backend/final_fetcher/recovery_attempts，CLI/MCP/cache 原样保留。计时 asset_timing 不含 URL。分类消费 issue_codes，不按 warning 重新推断。
-- 表格 table_layout_degraded_count 表示布局无法可靠验证，table_semantic_loss_count 表示更强的内容丢失信号。HTML/XML 公式先校验源 TeX，失败仅使用同节点唯一配对 MathML 转换并再校验；全部失败保留源表达及诊断。PDF 正文不进入这些修复流程。
-
-## Local Markdown and Cache Identity
-
-- 可信 Markdown 身份来自保存时以 envelope DOI 和实际路径显式注册，或结构化 YAML front matter 中的 doi/source/布尔 has_fulltext/content_kind/acquisition；文件名或正文偶现 DOI 不能证明归属。
-- sidecar、Markdown 或资产写入后显式增量注册 SHA-256；读取仅使用通过 DOI、scope、stat/hash 校验的当前索引条目。坏 YAML、缺字段、目录外路径和错误 DOI 不作为命中。
-- preferred.markdown 优先 fulltext，再按 completed_at（缺失时 mtime）选最新；entry 提供 identity_proof、来源、内容事实和 hash。Markdown 归属不能替代 fetch-envelope 请求匹配；具体复用流程见[本地优先决策树](presets.md#本地优先决策树)。
-
-## Static Provider Catalog
-
-`resource://paper-fetch/provider-catalog` 是 provider/source/capability 权威入口，含 schema_version、tool_version、sources、带 transport 的 routes、asset_default、browser/runtime/status/preflight capabilities 和 source_provider_map。选择 provider_hint/preferred_providers 或解释 source 时读取，不另维护静态名单。catalog 不证明依赖就绪或远端可访问：静态状态用 provider_status，真实页面用 browser_preflight。
-
-## 内部一致性诊断
-
-仅在结果矛盾或用户要求诊断时使用，普通任务消费工具结论：
-
-- 完整 acceptance schema 为 v2，单篇/批量紧凑摘要由同一报告投影；不要要求紧凑摘要具有完整报告全部字段。对照同一请求、产物与顶层 trace，保留每个 retry event；不从 warning、source 名或 has_fulltext 重建 acquisition/结论。
-- 资产计数和 preview 别名合并由工具负责；accepted preview 可合格，fallback preview 为 fidelity 降级。严格 local/full-size 直接读取 *_satisfied，不能由 agent 重新合并资产或手算分母。
-- request_satisfied 包含 sidecar version、extraction revision、DOI、acquisition、scope 和全部请求 modes 匹配。当前 sidecar version=5；不合格按 miss 重新抓取并保留已有 Markdown。读取返回状态和 fingerprint 解释 mismatch，不手算替代工具判断。
+取得全文（含降级）为 0。仅摘要、元数据或失败为 1，结果保留。参数错误为 2。批量任一项未满足目标即非零。独立附件任务依据附件验收判断是否满足目标。补图全部成功为 0，部分成功或失败为 1，参数错误为 2。

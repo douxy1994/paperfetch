@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 import hashlib
+from dataclasses import asdict
 from pathlib import Path
 
 from paper_fetch.artifacts import ArtifactStore
@@ -45,9 +45,6 @@ def _fulltext_envelope(article: ArticleModel) -> FetchEnvelope:
     return FetchEnvelope(
         doi=article.doi,
         source=article.source,
-        has_fulltext=True,
-        content_kind="fulltext",
-        has_abstract=True,
         trace=[event],
         quality=article.quality,
         article=article,

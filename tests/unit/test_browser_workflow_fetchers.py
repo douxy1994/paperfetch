@@ -1,7 +1,10 @@
 from __future__ import annotations
+
 import base64
-import pytest
 from unittest import mock
+
+import pytest
+
 from paper_fetch.providers import browser_workflow
 from paper_fetch.providers.browser_workflow.fetchers import context as fetcher_context
 from paper_fetch.providers.browser_workflow.fetchers import file as file_fetchers
@@ -10,7 +13,6 @@ from paper_fetch.providers.browser_workflow.fetchers.memo import (
     _MemoizedFigurePageFetcher,
 )
 from paper_fetch.runtime import RuntimeContext
-
 
 TEST_CDP_ENDPOINT = "ws://127.0.0.1:9222/devtools/browser/test"
 
@@ -905,7 +907,8 @@ def test_click_failure_keeps_original_target_and_never_requests_directly():
 
 def test_wiley_panel_re_resolves_control_after_redraw():
     from types import SimpleNamespace
-    from paper_fetch.providers.browser_workflow.fetchers import click
+
+    from paper_fetch.providers import _wiley_asset_policy as wiley_asset_policy
 
     page = mock.Mock()
     link = page.locator.return_value.first.locator.return_value.first
@@ -914,12 +917,12 @@ def test_wiley_panel_re_resolves_control_after_redraw():
     control = link.locator.return_value.locator.return_value.first
     control.get_attribute.return_value = "false"
     with mock.patch.object(
-        click,
+        wiley_asset_policy,
         "wait_for_atypon_body_dom_ready",
         return_value=SimpleNamespace(ready=True),
     ):
         assert (
-            click._wiley_link(
+            wiley_asset_policy._wiley_link(
                 page, ["https://example.test/si.zip"], lambda: 2000, lambda _: None
             )
             is link

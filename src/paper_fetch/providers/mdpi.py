@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
 from collections.abc import Mapping
+from typing import Any
 
 from ..extraction.html.availability_policy import AvailabilityPolicy
 from ..extraction.html.provider_rules import (
@@ -14,60 +14,20 @@ from ..extraction.html.provider_rules import (
 )
 from ..mdpi_url import is_mdpi_url, mdpi_landing_url_from_doi
 from ..models import AssetProfile
-from ..provider_contracts import ProviderRouteSpec, ProviderSpec
 from ..publisher_identity import normalize_doi
 from ..runtime import RuntimeContext
 from ..utils import empty_asset_results, normalize_text
 from . import _mdpi_assets, _mdpi_authors, _mdpi_dom, _mdpi_markdown, browser_workflow
-from ._registry import ProviderBundle, ProviderRenderPolicy
+from ._definitions import PROVIDER_DEFINITIONS
+from ._mdpi_supplement_click import reveal_supplement
+from ._registry import BrowserAssetPolicy, ProviderBundle, ProviderRenderPolicy
 from .base import RawFulltextPayload
 from .browser_runtime import BrowserHtmlReadiness
 from .browser_workflow.shared import extract_pdf_url_from_crossref
 
-_PROVIDER_SPEC = ProviderSpec(
-    name="mdpi",
-    display_name="MDPI",
-    official=True,
-    domains=("www.mdpi.com", "mdpi.com"),
-    doi_prefixes=("10.3390/",),
-    publisher_aliases=("mdpi", "mdpi ag"),
-    asset_default="body",
-    probe_capability="routing_signal",
-    provider_managed_abstract_only=False,
-    status_order=10,
-    base_domains=("www.mdpi.com",),
-    routes=(
-        ProviderRouteSpec(name="metadata", kind="metadata"),
-        ProviderRouteSpec(
-            name="browser_html",
-            kind="html",
-            browser_required=True,
-            browser_preflight=True,
-            auth_supported=True,
-            requires_playwright=True,
-            concurrency=1,
-        ),
-        ProviderRouteSpec(
-            name="browser_pdf",
-            kind="pdf",
-            browser_required=True,
-            browser_preflight=True,
-            auth_supported=True,
-            requires_playwright=True,
-            requires_pdf_conversion=True,
-            concurrency=1,
-        ),
-        ProviderRouteSpec(
-            name="assets",
-            kind="assets",
-            browser_optional=True,
-            requires_playwright=True,
-            timeout_seconds=20,
-            concurrency=2,
-            transient_retries=0,
-        ),
-    ),
-)
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["mdpi"]
+
+_PROVIDER_SPEC = _PROVIDER_DEFINITION.catalog
 
 MDPI_BROWSER_PROFILE = browser_workflow.make_browser_profile(
     "mdpi",
@@ -173,10 +133,10 @@ class MdpiClient(browser_workflow.BrowserWorkflowClient):
         normalized_doi = normalize_doi(str(metadata.get("doi") or doi or ""))
         if not normalized_doi:
             return empty_asset_results()
-        html_text = raw_payload.body.decode("utf-8", errors="replace")
+        html_text = raw_payload.content.body.decode("utf-8", errors="replace")
         assets = _mdpi_assets.extract_scoped_html_assets(
             html_text,
-            raw_payload.source_url,
+            raw_payload.content.source_url,
             asset_profile=asset_profile,
         )
         if not assets:
@@ -193,11 +153,16 @@ class MdpiClient(browser_workflow.BrowserWorkflowClient):
 
 
 PROVIDER_BUNDLE = ProviderBundle(
+    browser_asset_policy=BrowserAssetPolicy(
+        supplement_prefer_visible=True,
+        supplement_reveal=reveal_supplement,
+        click_supplements=True,
+    ),
     client_factory=MdpiClient,
     catalog=_PROVIDER_SPEC,
     html_rules=ProviderHtmlRules(
-        name="mdpi",
-        noise_profile=_mdpi_dom.MDPI_NOISE_PROFILE,
+        name=_PROVIDER_DEFINITION.rules_name,
+        noise_profile=_PROVIDER_DEFINITION.noise_profile,
         cleanup=ProviderCleanupRules(
             markdown_promo_tokens=_mdpi_dom.MDPI_MARKDOWN_PROMO_TOKENS,
             extraction_cleanup_selectors=_mdpi_dom.MDPI_EXTRACTION_CLEANUP_SELECTORS,
@@ -216,7 +181,7 @@ PROVIDER_BUNDLE = ProviderBundle(
             site_rule_overrides=_mdpi_dom.MDPI_SITE_RULE_OVERRIDES,
         ),
     ),
-    sources=("mdpi_html", "mdpi_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
     render_policy=ProviderRenderPolicy(
         mark_inline_assets=_mdpi_assets.mark_inline_assets,
     ),

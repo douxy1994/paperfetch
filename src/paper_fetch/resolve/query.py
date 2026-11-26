@@ -7,9 +7,9 @@ import argparse
 import json
 import re
 import urllib.parse
-from dataclasses import asdict, dataclass, field
-from typing import Any
 from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 from rapidfuzz import fuzz
 
@@ -24,24 +24,34 @@ from ..config import build_publisher_user_agent, build_runtime_env
 from ..elsevier_identifiers import extract_elsevier_pii_from_url
 from ..errors import ProviderFailure
 from ..extraction.html.landing import fetch_landing_html
-from ..html_lookup import is_usable_html_lookup_title
-from ..http import HttpTransport, RequestFailure
+from ..html_lookup import is_html_lookup_challenge_title, is_usable_html_lookup_title
+from ..http import HttpTransport, RequestFailure, decode_json_object_response
+from ..mdpi_url import mdpi_doi_from_landing_url
 from ..metadata.crossref import CrossrefLookupClient
 from ..metadata.types import CrossrefMetadata
-from ..mdpi_url import mdpi_doi_from_landing_url
+from ..providers.base import map_request_failure
+from ..publication_dates import publication_years
 from ..publisher_identity import (
+    DOI_PATTERN,
+    SICI_DOI_PATTERN,
     extract_doi,
     extract_doi_from_url,
     infer_provider_from_signals,
     normalize_doi,
 )
 from ..reason_codes import ERROR, NO_RESULT, NOT_SUPPORTED
+from ..rsc_url import is_rsc_silverchair_article
 from ..utils import canonical_author_key, normalize_text
+
+if TYPE_CHECKING:
+    from ..runtime import RuntimeContext
 
 CONFIDENT_SCORE_MIN = 0.90
 CONFIDENT_MARGIN_MIN = 0.05
 MIN_HTML_TITLE_LOOKUP_CHARS = 24
 MAX_URL_REDIRECTS = 3
+_PMC_ID_CONVERTER = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+_NCBI_ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
 FORMAL_PUBLICATION_RELAXED_SCORE_MIN = 0.84
 FORMAL_PUBLICATION_FORMAL_MARGIN_MIN = 0.10
 FORMAL_PUBLICATION_PREPRINT_SCORE_GAP_MAX = 0.20
@@ -101,14 +111,125 @@ class ResolvedQuery:
     candidates: list[dict[str, Any]] = field(default_factory=list)
     title: str | None = None
     provider_identifiers: dict[str, str] = field(default_factory=dict)
+    duration_ms: float | None = field(default=None, repr=False, compare=False)
+    access_details: Mapping[str, Any] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def access_failure(self) -> ProviderFailure | None:
+        if self.access_details is None:
+            return None
+        from ..quality.access_boundary import paywall_failure
+
+        details = dict(self.access_details)
+        return paywall_failure(details, body=details.pop("received_html", ""))
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(replace(self, access_details=None))
+        del payload["duration_ms"]
+        del payload["access_details"]
+        return payload
 
 
 def is_url(value: str) -> bool:
     parsed = urllib.parse.urlparse(value)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _ncbi_article_id(url: str) -> tuple[str, str] | None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.hostname == "pubmed.ncbi.nlm.nih.gov":
+        match = re.fullmatch(r"/([0-9]+)/?", parsed.path)
+        return ("pubmed", match[1]) if match else None
+    if parsed.hostname == "pmc.ncbi.nlm.nih.gov":
+        prefix = r"/(?:pmc/)?articles/"
+    elif parsed.hostname in {"ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov"}:
+        prefix = "/pmc/articles/"
+    else:
+        return None
+    match = re.fullmatch(
+        rf"{prefix}(PMC[0-9]+)(?:/(?:pdf(?:/[^/]*)?)?)?", parsed.path, re.IGNORECASE
+    )
+    return ("pmc", match[1].upper()) if match else None
+
+
+def _ncbi_timeout(context: RuntimeContext | None) -> float:
+    if context is None:
+        return 15.0
+    context.raise_if_cancelled()
+    remaining = context.remaining_seconds(15.0)
+    if remaining <= 0:
+        raise ProviderFailure(
+            ERROR, "Request deadline exceeded during NCBI resolution."
+        ).with_updates(
+            provider="resolver",
+            stage="identity",
+            error_category="timeout",
+            retryable=False,
+        )
+    return remaining
+
+
+def _ncbi_doi(
+    database: str,
+    article_id: str,
+    *,
+    transport: HttpTransport,
+    context: RuntimeContext | None,
+) -> str | None:
+    def fetch(url: str, query: dict[str, str]) -> dict[str, Any]:
+        timeout = _ncbi_timeout(context)
+        try:
+            response = transport.request(
+                "GET",
+                url,
+                query={**query, "tool": "paper-fetch"},
+                timeout=timeout,
+                retry_on_transient=True,
+            )
+            result = decode_json_object_response(response, label="NCBI")
+        except RequestFailure:
+            result = {}
+        _ncbi_timeout(context)
+        return result
+
+    def canonical(value: Any) -> str | None:
+        doi = normalize_doi(value) if isinstance(value, str) else ""
+        return (
+            doi
+            if DOI_PATTERN.fullmatch(doi) or SICI_DOI_PATTERN.fullmatch(doi)
+            else None
+        )
+
+    records = fetch(_PMC_ID_CONVERTER, {"ids": article_id, "format": "json"}).get(
+        "records"
+    )
+    if isinstance(records, list):
+        for record in records:
+            if (
+                isinstance(record, Mapping)
+                and str(record.get("status", "")).casefold() != "error"
+                and any(
+                    str(record.get(key, "")).casefold() == article_id.casefold()
+                    for key in ("pmcid", "pmid", "requested-id")
+                )
+                and (doi := canonical(record.get("doi")))
+            ):
+                return doi
+
+    uid = article_id.removeprefix("PMC")
+    result = fetch(_NCBI_ESUMMARY, {"db": database, "id": uid, "retmode": "json"}).get(
+        "result"
+    )
+    summary = result.get(uid) if isinstance(result, Mapping) else None
+    article_ids = summary.get("articleids") if isinstance(summary, Mapping) else None
+    if isinstance(article_ids, list):
+        for item in article_ids:
+            if isinstance(item, Mapping) and item.get("idtype") == "doi":
+                if doi := canonical(item.get("value")):
+                    return doi
+    return None
 
 
 def _ams_sici_doi_from_url(value: str) -> str | None:
@@ -152,13 +273,6 @@ def candidate_score(query: str, candidate_title: str) -> float:
     return round((0.7 * jaccard) + (0.3 * ratio), 6)
 
 
-def _published_year(value: Any) -> int | None:
-    match = re.search(r"\b(1\d{3}|2\d{3})\b", str(value or ""))
-    if not match:
-        return None
-    return int(match.group(1))
-
-
 def _candidate_author_keys(candidate: Mapping[str, Any]) -> set[str]:
     return {
         key
@@ -171,33 +285,106 @@ def _candidate_author_keys(candidate: Mapping[str, Any]) -> set[str]:
     }
 
 
+def _author_name_parts(value: str) -> tuple[str, list[str]]:
+    parts = value.casefold().split(",", 1)
+
+    def tokens(text: str) -> list[str]:
+        return re.findall(r"[^\W\d_]+", text, re.UNICODE)
+
+    if len(parts) == 2:
+        return " ".join(tokens(parts[0])), tokens(parts[1])
+    words = tokens(value.casefold())
+    return (words[-1], words[:-1]) if words else ("", [])
+
+
+def _author_evidence(left: str, right: str) -> float:
+    surname, given = _author_name_parts(left)
+    other_surname, other_given = _author_name_parts(right)
+    if not surname or surname != other_surname:
+        return 0.0
+    if not given or not other_given:
+        return 0.5
+    for first, second in zip(given, other_given, strict=False):
+        if first != second and not (
+            first[0] == second[0] and min(len(first), len(second)) == 1
+        ):
+            return 0.0
+    if given == other_given and all(len(part) > 1 for part in given):
+        return 1.0
+    return 0.8
+
+
 def _author_match_score(
     requested_authors: tuple[str, ...], candidate: Mapping[str, Any]
 ) -> float:
-    requested_keys = {
-        key
-        for key in (canonical_author_key(author) for author in requested_authors)
-        if key
-    }
-    if not requested_keys:
+    requested = [author for author in requested_authors if normalize_text(author)]
+    authors = [
+        str(author)
+        for author in candidate.get("authors") or []
+        if normalize_text(author)
+    ]
+    if not requested or not authors:
         return 0.0
-    candidate_keys = _candidate_author_keys(candidate)
-    if not candidate_keys:
-        return 0.0
-    return len(requested_keys & candidate_keys) / len(requested_keys)
+    # Rectangular Hungarian assignment with dummy authors: each candidate can
+    # support only one requested name, and unmatched names contribute zero.
+    n, m = len(requested), max(len(requested), len(authors))
+    costs = [
+        [-_author_evidence(name, author) for author in authors]
+        + [0.0] * (m - len(authors))
+        for name in requested
+    ]
+    u, v, assignment = [0.0] * (n + 1), [0.0] * (m + 1), [0] * (m + 1)
+    for row in range(1, n + 1):
+        assignment[0] = row
+        column, minimum, used, previous = (
+            0,
+            [float("inf")] * (m + 1),
+            [False] * (m + 1),
+            [0] * (m + 1),
+        )
+        while True:
+            used[column] = True
+            active = assignment[column]
+            delta, next_column = float("inf"), 0
+            for j in range(1, m + 1):
+                if used[j]:
+                    continue
+                cost = costs[active - 1][j - 1] - u[active] - v[j]
+                if cost < minimum[j]:
+                    minimum[j], previous[j] = cost, column
+                if minimum[j] < delta:
+                    delta, next_column = minimum[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[assignment[j]] += delta
+                    v[j] -= delta
+                else:
+                    minimum[j] -= delta
+            column = next_column
+            if assignment[column] == 0:
+                break
+        while column:
+            previous_column = previous[column]
+            assignment[column] = assignment[previous_column]
+            column = previous_column
+    return round(
+        sum(-costs[row - 1][j - 1] for j, row in enumerate(assignment[1:], 1) if row)
+        / n,
+        6,
+    )
 
 
 def _year_match_score(year: int | None, candidate: Mapping[str, Any]) -> float:
     if year is None:
         return 0.0
-    candidate_year = _published_year(candidate.get("published"))
-    if candidate_year is None:
-        return 0.0
-    if candidate_year == year:
-        return 1.0
-    if abs(candidate_year - year) == 1:
-        return 0.5
-    return 0.0
+    years = publication_years(candidate.get("publication_dates"))
+    return max(
+        (
+            1.0 if value == year else 0.5 if abs(value - year) == 1 else 0.0
+            for value in years
+        ),
+        default=0.0,
+    )
 
 
 def is_preprint_candidate(candidate: Mapping[str, Any]) -> bool:
@@ -223,7 +410,7 @@ def score_candidates(
         _candidate_author_keys(item) for item in candidates
     )
     use_year_score = request.year is not None and any(
-        _published_year(item.get("published")) is not None for item in candidates
+        bool(publication_years(item.get("publication_dates"))) for item in candidates
     )
     author_weight = 0.12 if use_author_score else 0.0
     year_weight = 0.06 if use_year_score else 0.0
@@ -251,7 +438,10 @@ def score_candidates(
                 "title": item.get("title"),
                 "authors": item.get("authors") or [],
                 "journal_title": item.get("journal_title"),
-                "published": item.get("published"),
+                "publication_dates": item.get("publication_dates") or [],
+                "article_type": item.get("article_type"),
+                "relations": item.get("relations") or [],
+                "update_to": item.get("update_to") or [],
                 "landing_page_url": item.get("landing_page_url"),
                 "provider_hint": provider_hint,
                 "score": score,
@@ -337,6 +527,7 @@ def resolve_query(
     *,
     transport: HttpTransport | None = None,
     env: Mapping[str, str] | None = None,
+    context: RuntimeContext | None = None,
 ) -> ResolvedQuery:
     request = StructuredResolveRequest.from_value(query)
     normalized_query = request.lookup_query
@@ -367,11 +558,54 @@ def resolve_query(
             confidence=1.0,
         )
 
-    active_transport = transport or HttpTransport()
+    active_transport = (
+        transport
+        or (context.transport if context is not None else None)
+        or HttpTransport()
+    )
     active_env = env or build_runtime_env()
     crossref = CrossrefLookupClient(active_transport, active_env)
 
     if is_url(normalized_query):
+        ncbi_id = _ncbi_article_id(normalized_query)
+        if ncbi_id is not None and (
+            doi := _ncbi_doi(*ncbi_id, transport=active_transport, context=context)
+        ):
+            timeout = _ncbi_timeout(context)
+            ncbi_crossref = CrossrefLookupClient(
+                active_transport,
+                {
+                    key: value
+                    for key, value in active_env.items()
+                    if key != "CROSSREF_MAILTO"
+                },
+            )
+            try:
+                ncbi_metadata = ncbi_crossref.fetch_metadata(
+                    {"doi": doi}, timeout=timeout
+                )
+            except (ProviderFailure, RequestFailure):
+                ncbi_metadata = None
+            _ncbi_timeout(context)
+            landing_url = (ncbi_metadata or {}).get("landing_page_url")
+            if landing_url and _ncbi_article_id(landing_url) is not None:
+                landing_url = None
+            provider_hint = infer_provider_from_signals(
+                doi=doi
+            ) or infer_provider_from_signals(
+                landing_urls=[landing_url],
+                publishers=[(ncbi_metadata or {}).get("publisher")],
+            )
+            return ResolvedQuery(
+                query=normalized_query,
+                query_kind="url",
+                doi=doi,
+                title=(ncbi_metadata or {}).get("title"),
+                landing_url=landing_url,
+                provider_hint=provider_hint,
+                confidence=1.0,
+            )
+
         mdpi_doi = mdpi_doi_from_landing_url(normalized_query)
         if mdpi_doi:
             return ResolvedQuery(
@@ -420,6 +654,9 @@ def resolve_query(
             "User-Agent": build_publisher_user_agent(active_env),
         }
         current_url = normalized_query
+        rsc_article = is_rsc_silverchair_article(current_url)
+        landing_fetch = None
+        landing_failure = None
         try:
             landing_fetch = fetch_landing_html(
                 current_url,
@@ -442,9 +679,46 @@ def resolve_query(
                     provider_hint=provider_hint,
                     confidence=1.0,
                 )
+            landing_failure = exc
+        if rsc_article:
+            from ..providers.rsc import resolve_article_page
+
+            identity = resolve_article_page(
+                current_url, landing=landing_fetch, env=active_env, context=context
+            )
+            if identity is not None:
+                return ResolvedQuery(
+                    query=normalized_query,
+                    query_kind="url",
+                    doi=identity.doi,
+                    landing_url=identity.url,
+                    provider_hint="rsc",
+                    confidence=0.95,
+                    title=identity.title,
+                    access_details=identity.access_failure.diagnostics.details
+                    if identity.access_failure is not None
+                    else None,
+                )
+            if landing_fetch is not None and not landing_fetch.metadata.get(
+                "lookup_challenge_title"
+            ):
+                return ResolvedQuery(
+                    query=normalized_query,
+                    query_kind="url",
+                    landing_url=normalized_query,
+                    provider_hint="rsc",
+                )
+        if landing_fetch is None:
+            if landing_failure is not None:
+                raise map_request_failure(
+                    landing_failure, provider="resolver", stage="identity"
+                ).with_updates(
+                    code=ERROR,
+                    message=f"Failed to fetch landing page: {landing_failure}",
+                ) from landing_failure
             raise ProviderFailure(
-                ERROR, f"Failed to fetch landing page: {exc}"
-            ) from exc
+                ERROR, f"Failed to fetch landing page: {landing_failure}"
+            ) from landing_failure
         response_url = landing_fetch.final_url
         html_metadata = landing_fetch.metadata
         landing_url = urllib.parse.urljoin(
@@ -473,7 +747,12 @@ def resolve_query(
             min_normalized_chars=MIN_HTML_TITLE_LOOKUP_CHARS,
         ):
             title_for_lookup = lookup_title
-        selected_title = html_title or title_for_lookup
+        selected_title = (
+            html_title if is_usable_html_lookup_title(html_title) else title_for_lookup
+        )
+        challenge_title = html_metadata.get(
+            "lookup_challenge_title"
+        ) or is_html_lookup_challenge_title(html_title)
         url_candidates: list[dict[str, Any]] = []
         confidence = 1.0 if direct_doi else (0.95 if resolved_doi else 0.0)
         if title_for_lookup and (not resolved_doi or provider_hint is None):
@@ -497,7 +776,9 @@ def resolve_query(
             query=normalized_query,
             query_kind="url",
             doi=resolved_doi,
-            landing_url=landing_url,
+            landing_url=None
+            if challenge_title and not resolved_doi and not selected_title
+            else landing_url,
             provider_hint=provider_hint,
             confidence=confidence,
             candidates=url_candidates,

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from collections.abc import Callable, Mapping
 
 from ...provider_catalog import (
     provider_base_domains,
@@ -89,22 +89,19 @@ class ProviderBrowserProfile:
     shared_browser_image_fetcher: bool
     html_readiness: BrowserHtmlReadiness | None = None
     policy: BrowserWorkflowPolicy = DEFAULT_BROWSER_WORKFLOW_POLICY
-
-    def __getattr__(self, name: str) -> Any:
-        if name in BrowserWorkflowPolicy.__dataclass_fields__:
-            return getattr(self.policy, name)
-        raise AttributeError(name)
+    scoped_asset_extractor: Callable[..., list[dict[str, Any]]] | None = None
 
 
 def make_browser_profile(
     name: str,
     *,
     catalog: ProviderSpec,
-    fallback_author_extractor: Callable[[str], list[str]],
+    fallback_author_extractor: Callable[[str], list[str]] | None,
     html_readiness: BrowserHtmlReadiness | None = None,
     markdown_publisher: str | None = None,
     shared_browser_image_fetcher: bool = True,
     policy: BrowserWorkflowPolicy = DEFAULT_BROWSER_WORKFLOW_POLICY,
+    scoped_asset_extractor: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> ProviderBrowserProfile:
     """Build catalog-owned routing fields plus provider-specific extraction hooks."""
 
@@ -121,6 +118,7 @@ def make_browser_profile(
         shared_browser_image_fetcher=shared_browser_image_fetcher,
         html_readiness=html_readiness,
         policy=policy,
+        scoped_asset_extractor=scoped_asset_extractor,
     )
 
 
@@ -169,3 +167,15 @@ def validate_browser_profile_catalog_sync(
             f"Browser profile {profile.name!r} is out of sync with the provider "
             f"catalog: {', '.join(mismatches)}"
         )
+
+
+__all__ = [
+    "DEFAULT_BROWSER_WORKFLOW_POLICY",
+    "BrowserWorkflowBootstrapResult",
+    "BrowserWorkflowPolicy",
+    "ProviderBrowserProfile",
+    "browser_profile_catalog_mismatches",
+    "make_atypon_browser_profile",
+    "make_browser_profile",
+    "validate_browser_profile_catalog_sync",
+]

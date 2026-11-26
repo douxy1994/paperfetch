@@ -2,14 +2,14 @@
 
 import pytest
 
-from paper_fetch.models import FetchEnvelope
-from paper_fetch.providers.springer import SpringerClient
+from paper_fetch.models import FetchEnvelope, Quality
 from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
+from paper_fetch.providers.springer import SpringerClient
 from paper_fetch.runtime import RuntimeContext
-from paper_fetch.tracing import trace_from_markers
+from paper_fetch.tracing import trace_event
 from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
-from tests.support.acquired_publisher_inputs import _record, _response
 from tests.support._paper_fetch_support import FixtureHtmlTransport
+from tests.support.acquired_publisher_inputs import _record, _response
 
 
 @pytest.mark.parametrize(
@@ -41,7 +41,7 @@ def test_abstract_only_diagnostic_survives_successful_pdf_recovery(
             markdown_text="opaque PDF output",
             merged_metadata=metadata,
         ),
-        trace=trace_from_markers(["fulltext:springer_pdf_fallback_ok"]),
+        trace=[trace_event("fulltext", "springer_pdf_fallback", "ok")],
     )
 
     def recovered_pdf(attempt, **kwargs):
@@ -67,9 +67,9 @@ def test_abstract_only_diagnostic_survives_successful_pdf_recovery(
         FetchEnvelope(
             doi=doi,
             source="springer_pdf",
-            has_fulltext=True,
             article=result.article,
             trace=result.trace,
+            quality=Quality(has_fulltext=True),
         ),
         asset_profile="none",
     )

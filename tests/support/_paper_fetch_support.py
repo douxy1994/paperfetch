@@ -1,5 +1,7 @@
 from __future__ import annotations
+
 from pathlib import Path
+
 from paper_fetch import service as paper_fetch
 from paper_fetch.http import (
     DEFAULT_TIMEOUT_SECONDS,
@@ -20,6 +22,7 @@ from paper_fetch.providers.base import (
     ProviderClient,
 )
 from paper_fetch.utils import empty_asset_results
+from tests.support.transport import RecordedStreamTransport
 
 
 class FixtureProvider(ProviderClient):
@@ -101,7 +104,7 @@ class FixtureProvider(ProviderClient):
         return empty_asset_results()
 
 
-class FixtureHtmlTransport(HttpTransport):
+class FixtureHtmlTransport(RecordedStreamTransport, HttpTransport):
     def __init__(self, responses):
         self.responses = responses
         self.calls: list[dict[str, object]] = []
@@ -203,7 +206,7 @@ def http_response(
     }
 
 
-class RecordingTransport(HttpTransport):
+class RecordingTransport(RecordedStreamTransport, HttpTransport):
     def __init__(self, responses: dict[tuple[str, str], object]) -> None:
         self.responses = responses
         self.calls: list[dict[str, object]] = []
@@ -356,7 +359,9 @@ def sample_article(doi: str = "10.1016/test") -> paper_fetch.ArticleModel:
             authors=["Alice Example", "Bob Example"],
             abstract="Example abstract",
             journal="Example Journal",
-            published="2026-01-01",
+            publication_dates=[
+                {"kind": "unspecified", "value": "2026-01-01", "source": "test"}
+            ],
         ),
         sections=[
             Section(

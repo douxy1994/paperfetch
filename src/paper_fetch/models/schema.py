@@ -11,8 +11,10 @@ from ..acquisition import (
     AcquisitionRepresentation,
     AcquisitionTransport,
     coerce_acquisition_provenance,
+    is_pdf_article,
 )
-from ..tracing import TraceEvent, source_trail_from_trace, trace_from_markers
+from ..publication_dates import PublicationDate
+from ..tracing import TraceEvent
 from ..utils import normalize_text
 
 SourceKind = Literal[
@@ -28,6 +30,8 @@ SourceKind = Literal[
     "mdpi_pdf",
     "royalsocietypublishing_html",
     "royalsocietypublishing_pdf",
+    "rsc_html",
+    "rsc_pdf",
     "annualreviews_html",
     "annualreviews_pdf",
     "oxfordacademic_html",
@@ -92,8 +96,8 @@ QualityConfidence = Literal["high", "medium", "low"]
 
 
 TRUNCATION_WARNING = "Output truncated to satisfy token budget."
-# 7.0 changes HTML/XML extraction and confirmed access-stop semantics across providers.
-EXTRACTION_REVISION = 11
+# Increment when extraction changes invalidate previously cached articles.
+EXTRACTION_REVISION = 15
 
 
 @dataclass
@@ -103,7 +107,9 @@ class Metadata:
     abstract: str | None = None
     journal: str | None = None
     article_type: str | None = None
-    published: str | None = None
+    publication_dates: list[PublicationDate] = field(default_factory=list)
+    relations: list[dict[str, Any]] = field(default_factory=list)
+    update_to: list[dict[str, Any]] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
     license_urls: list[str] = field(default_factory=list)
     landing_page_url: str | None = None
@@ -199,13 +205,16 @@ class AssetKindSummary:
     total: int = 0
     requested: int = 0
     full_size: int = 0
-    preview: int = 0
     accepted_preview: int = 0
     fallback_preview: int = 0
     failed: int = 0
     placeholder_suspected: int = 0
     not_requested: int = 0
     not_archived: int = 0
+
+    @property
+    def preview(self) -> int:
+        return self.accepted_preview + self.fallback_preview
 
 
 def _empty_asset_kind_summaries() -> dict[AssetLogicalKind, AssetKindSummary]:
@@ -228,10 +237,8 @@ class AssetQualitySummary:
     expected: int | None = None
     discovered: int = 0
     attempted: int = 0
-    total: int = 0
     local: int = 0
     full_size: int = 0
-    preview: int = 0
     accepted_preview: int = 0
     fallback_preview: int = 0
     failed: int = 0
@@ -246,6 +253,10 @@ class AssetQualitySummary:
         default_factory=_empty_asset_kind_summaries
     )
     diagnostics: list[AssetDiagnostic] = field(default_factory=list)
+
+    @property
+    def preview(self) -> int:
+        return self.accepted_preview + self.fallback_preview
 
 
 @dataclass
@@ -284,7 +295,6 @@ class Quality:
     content_kind: ContentKind = "metadata_only"
     has_abstract: bool = False
     warnings: list[str] = field(default_factory=list)
-    source_trail: list[str] = field(default_factory=list)
     token_estimate_breakdown: TokenEstimateBreakdown = field(
         default_factory=TokenEstimateBreakdown
     )
@@ -307,7 +317,6 @@ class Quality:
         from .tokens import coerce_token_estimate_breakdown
 
         self.warnings = _dedupe_strings(self.warnings)
-        self.source_trail = _dedupe_strings(self.source_trail)
         self.flags = _dedupe_strings(self.flags)
         self.body_metrics = coerce_body_quality_metrics(self.body_metrics)
         self.semantic_losses = coerce_semantic_losses(self.semantic_losses)
@@ -381,19 +390,6 @@ class RenderContext:
             self.warnings.append(TRUNCATION_WARNING)
 
 
-_FETCH_ENVELOPE_QUALITY_FIELDS = frozenset(
-    {
-        "has_fulltext",
-        "content_kind",
-        "has_abstract",
-        "warnings",
-        "source_trail",
-        "token_estimate",
-        "token_estimate_breakdown",
-    }
-)
-
-
 @dataclass
 class SupplementaryResult:
     assets: list[dict[str, Any]] = field(default_factory=list)
@@ -431,41 +427,16 @@ class SupplementaryResult:
 class FetchEnvelope:
     doi: str | None
     source: str
-    has_fulltext: bool
     target: Literal["paper", "supplementary"] = "paper"
     supplementary: SupplementaryResult | None = None
-    content_kind: ContentKind = "metadata_only"
-    has_abstract: bool = False
-    warnings: list[str] = field(default_factory=list)
-    source_trail: list[str] = field(default_factory=list)
     trace: list[TraceEvent] = field(default_factory=list)
-    token_estimate: int = 0
-    token_estimate_breakdown: TokenEstimateBreakdown = field(
-        default_factory=TokenEstimateBreakdown
-    )
     quality: Quality = field(default_factory=Quality)
     article: ArticleModel | None = None
     markdown: str | None = None
     metadata: Metadata | None = None
     diagnostic_artifacts: list[dict[str, Any]] = field(default_factory=list)
     acquisition: AcquisitionProvenance | None = None
-
-    def __getattribute__(self, name: str) -> Any:
-        if name in _FETCH_ENVELOPE_QUALITY_FIELDS:
-            state = object.__getattribute__(self, "__dict__")
-            quality = state.get("quality")
-            if quality is not None:
-                return getattr(quality, name)
-        return object.__getattribute__(self, name)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in _FETCH_ENVELOPE_QUALITY_FIELDS:
-            state = object.__getattribute__(self, "__dict__")
-            quality = state.get("quality")
-            if quality is not None and name not in state:
-                setattr(quality, name, value)
-                return
-        object.__setattr__(self, name, value)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from .codec import model_to_payload
@@ -476,17 +447,6 @@ class FetchEnvelope:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
 
     def __post_init__(self) -> None:
-        from .quality import _dedupe_strings
-        from .tokens import coerce_token_estimate_breakdown
-
-        state = object.__getattribute__(self, "__dict__")
-        has_fulltext = bool(state["has_fulltext"])
-        content_kind = state["content_kind"]
-        has_abstract = bool(state["has_abstract"])
-        warnings = state["warnings"]
-        source_trail = state["source_trail"]
-        token_estimate = int(state["token_estimate"])
-        token_estimate_breakdown = state["token_estimate_breakdown"]
         self.acquisition = coerce_acquisition_provenance(self.acquisition)
         if self.article is not None:
             self.quality = self.article.quality
@@ -498,38 +458,10 @@ class FetchEnvelope:
                 raise ValueError(
                     "FetchEnvelope and ArticleModel acquisition provenance must match."
                 )
-        if self.trace and not source_trail:
-            source_trail = source_trail_from_trace(self.trace)
-        elif source_trail and not self.trace:
-            self.trace = trace_from_markers(source_trail)
-        if content_kind == "fulltext":
-            has_fulltext = True
-        elif content_kind == "abstract_only":
-            has_fulltext = False
-            has_abstract = True
-        elif has_fulltext:
-            content_kind = "fulltext"
-        elif has_abstract:
-            content_kind = "abstract_only"
-        self.quality.has_fulltext = self.quality.has_fulltext or has_fulltext
-        if content_kind != "metadata_only":
-            self.quality.content_kind = content_kind
-        self.quality.has_abstract = self.quality.has_abstract or has_abstract
-        self.quality.warnings = _dedupe_strings([*self.quality.warnings, *warnings])
-        self.quality.source_trail = _dedupe_strings(
-            [*self.quality.source_trail, *source_trail]
-        )
-        if token_estimate and not self.quality.token_estimate:
-            self.quality.token_estimate = token_estimate
-        if (
-            token_estimate_breakdown != TokenEstimateBreakdown()
-            and self.quality.token_estimate_breakdown == TokenEstimateBreakdown()
-        ):
-            self.quality.token_estimate_breakdown = coerce_token_estimate_breakdown(
-                token_estimate_breakdown
-            )
-        for name in _FETCH_ENVELOPE_QUALITY_FIELDS:
-            state.pop(name, None)
+            self.article.trace = self.trace
+            if not self.diagnostics:
+                self.diagnostics = dict(self.article.diagnostics)
+            self.article.diagnostics = self.diagnostics
 
 
 @dataclass(kw_only=True)
@@ -543,7 +475,9 @@ class ArticleModel:
     quality: Quality = field(
         default_factory=lambda: Quality(has_fulltext=False, token_estimate=0)
     )
+    trace: list[TraceEvent] = field(default_factory=list)
     acquisition: AcquisitionProvenance | None = None
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from .codec import model_to_payload
@@ -582,11 +516,10 @@ class ArticleModel:
         self,
         *,
         include_refs: str | None = None,
-        include_figures: str | None = None,
-        include_supplementary: bool | None = None,
         asset_profile: AssetProfile = "none",
         max_tokens: MaxTokensMode = "full_text",
     ) -> str:
+        from ..provider_catalog import provider_render_policy_for_source
         from .render import (
             _append_abstract_with_budget,
             _append_sections_with_budget,
@@ -600,15 +533,11 @@ class ArticleModel:
             render_table_asset_groups,
         )
 
-        from ..acquisition import is_pdf_article
-
         preserve_pdf = is_pdf_article(self)
         warnings = list(self.quality.warnings)
         render_plan = _build_markdown_render_plan(
             self,
             include_refs=include_refs,
-            include_figures=include_figures,
-            include_supplementary=include_supplementary,
             asset_profile=asset_profile,
             max_tokens=max_tokens,
         )
@@ -691,8 +620,6 @@ class ArticleModel:
         if preserve_pdf:
             return "\n".join(lines) + "\n"
         markdown = "\n".join(lines).strip() + "\n"
-        from ..provider_catalog import provider_render_policy_for_source
-
         policy = provider_render_policy_for_source(self.source)
         if policy is not None and policy.finalize_markdown is not None:
             markdown = policy.finalize_markdown(markdown)
@@ -720,6 +647,7 @@ __all__ = [
     "MaxTokensMode",
     "Metadata",
     "OutputMode",
+    "PublicationDate",
     "Quality",
     "QualityConfidence",
     "Reference",

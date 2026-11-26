@@ -1,14 +1,15 @@
 """ScienceDirect DOM boundary scenarios."""
 
-from paper_fetch.providers import _elsevier_html as html
-from paper_fetch.providers.elsevier import ElsevierClient
 from types import SimpleNamespace
 
+import pytest
+from bs4 import BeautifulSoup
+
+from paper_fetch.providers import _elsevier_html as html
+from paper_fetch.providers._payloads import build_provider_payload
 from paper_fetch.providers.browser_runtime import selection
 from paper_fetch.providers.browser_runtime.api import load_runtime_config
-from paper_fetch.providers._payloads import build_provider_payload
-from bs4 import BeautifulSoup
-import pytest
+from paper_fetch.providers.elsevier import ElsevierClient
 
 DOI = "10.1016/example"
 PII = "S016819232400090X"
@@ -55,7 +56,7 @@ def test_main_response_matches_url_pii_and_doi():
 
 
 def test_backend_and_profile_are_isolated_from_pnas(monkeypatch, tmp_path):
-    # This contract covers the legacy Linux x64 JSON-state owner.
+    # This contract covers the Linux x64 JSON-state owner.
     monkeypatch.setattr(selection, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
         selection, "platform", SimpleNamespace(machine=lambda: "x86_64")
@@ -67,7 +68,7 @@ def test_backend_and_profile_are_isolated_from_pnas(monkeypatch, tmp_path):
     other = load_runtime_config(env, provider="pnas", doi="10.1073/test")
     actual = load_runtime_config(env, provider="elsevier", doi=DOI)
     assert actual.backend == "byparr"
-    assert actual.user_data_dir.name == "elsevier-byparr"
+    assert actual.user_data_dir.name == "elsevier"
     assert actual.user_data_dir != other.user_data_dir
 
 
@@ -106,11 +107,12 @@ def test_article_scope_authors_captions_references_and_asset_profiles():
 
 
 def test_unsupported_elsevier_keeps_api_cache_capability(monkeypatch):
-    from paper_fetch.capability_scope import capability_scopes_for_query
-    from paper_fetch.providers.browser_runtime import platforms
+    from paper_fetch import capability_scope
 
-    monkeypatch.setattr(platforms, "supported_platform", lambda: False)
-    scopes = capability_scopes_for_query({"ELSEVIER_API_KEY": "key"}, DOI)
+    monkeypatch.setattr(capability_scope, "supported_platform", lambda: False)
+    scopes = capability_scope.capability_scopes_for_query(
+        {"ELSEVIER_API_KEY": "key"}, DOI
+    )
     assert len(scopes) == 2 and scopes[0].startswith("credential:")
     assert scopes[1] == "public"
 
@@ -248,8 +250,8 @@ def test_reference_numbers_are_shared_by_extraction_and_article_without_year_cou
 
 @pytest.mark.parametrize("label", ["(1)", "1.", "a)", "•"])
 def test_list_label_first_paragraph_and_nested_blocks(label):
-    from paper_fetch.providers._html_section_markdown import render_container_markdown
     from paper_fetch.models.markdown import normalize_markdown_text
+    from paper_fetch.providers._html_section_markdown import render_container_markdown
     from tests.support.markdown_lists import ancestor, inline_text, markdown_tree
 
     soup = BeautifulSoup(
@@ -277,3 +279,24 @@ def test_list_label_first_paragraph_and_nested_blocks(label):
     assert "x=1" in inline_text(items[0])
     images = [n for n in tree.walk() if n.type == "image"]
     assert len(images) == 1 and ancestor(images[0], "list_item") is items[0]
+
+
+def test_citation_doi_is_bound_to_the_article_and_conflicts_are_rejected():
+    from paper_fetch.providers._errors import ProviderFailure
+
+    source = f'<meta name="citation_doi" content="{DOI}"><h1>Results</h1>'
+    payload = build_provider_payload(
+        provider="elsevier",
+        route_kind="html",
+        source_url=URL,
+        body=source.encode(),
+        content_type="text/html",
+        markdown_text="## Results\n\nArticle body.",
+        merged_metadata={"title": "Results"},
+        trace_events=[],
+    )
+    client = ElsevierClient(None, {})
+    assert client.to_article_model({}, payload).doi == DOI
+    with pytest.raises(ProviderFailure) as exc:
+        client.to_article_model({"doi": "10.1016/different"}, payload)
+    assert exc.value.code == "identity_mismatch"

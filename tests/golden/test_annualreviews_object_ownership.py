@@ -1,21 +1,21 @@
 """P08/P26 source-object identities, occurrence counts, content and positions."""
 
-from collections import Counter
 import re
+from collections import Counter
+from types import SimpleNamespace
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup
 import pytest
+from bs4 import BeautifulSoup
 
 from paper_fetch.models.markdown import iter_markdown_images
-from tests.golden_criteria import golden_criteria_sample_for_doi
-from tests.golden_criteria import source_selections
+from tests.golden_criteria import golden_criteria_sample_for_doi, source_selections
 from tests.paths import REPO_ROOT
 from tests.support.canonical_content import source_prose_blocks
 from tests.support.object_content import (
+    assert_image_occurrences,
     assert_object_position,
     assert_source_tables,
-    assert_image_occurrences,
 )
 from tests.support.reviewed_publisher_content import _words
 from tests.support.test_evidence import evidence_cache
@@ -23,8 +23,6 @@ from tests.support.verified_source_inputs import (
     build_verified_source_article,
     inspect_original,
 )
-from types import SimpleNamespace
-
 
 CONTROL = "10.1146/annurev-control-090419-075625"
 CASES = {
@@ -71,6 +69,26 @@ def _source(doi):
     markdown = article.to_ai_markdown(include_refs="all", asset_profile="all")
     # Compare source occurrence identities after resolving persistent image
     # paths through the article's recorded original URL.
+    if doi == CONTROL:
+        formulas = [i for i in iter_markdown_images(markdown) if i.alt == "Formula"]
+        original_urls = [
+            urljoin(row["source_url"], n["src"])
+            for n in soup.select('#itemFullTextId img[src*="/eq-075625-"]')
+        ]
+        # Equal byte streams can serve distinct equation URLs. Resolve each
+        # occurrence against its own source object before comparing positions.
+        for image, origin in reversed(list(zip(formulas, original_urls, strict=True))):
+            asset = next(
+                a
+                for a in article.assets
+                if origin in {a.url, a.download_url, a.original_url, a.source_url}
+            )
+            assert image.url in {asset.path, origin}
+            markdown = (
+                markdown[: image.start]
+                + image.text.replace(image.url, origin)
+                + markdown[image.end :]
+            )
     for asset in article.assets:
         origin = asset.download_url or asset.original_url
         if asset.path and origin:

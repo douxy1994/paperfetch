@@ -1,13 +1,15 @@
 from __future__ import annotations
+
 import tempfile
 import unittest
 from pathlib import Path
-from paper_fetch.providers import _springer_html as springer_html
+
+from paper_fetch.providers import _springer_assets
 from paper_fetch.providers import springer as springer_provider
 from paper_fetch.runtime import RuntimeContext
 from tests.golden_criteria import golden_criteria_asset
 from tests.support._atypon_browser_workflow_provider_support import png_header
-
+from tests.support.transport import RecordedStreamTransport
 
 SPRINGER_CLASSIC_DOI = "10.1007/s10584-011-0143-4"
 SPRINGER_CLASSIC_TITLE = "Hydrological response to climate change in a glacierized catchment in the Himalayas"
@@ -53,7 +55,7 @@ NATURE_HEADER_SVG_URL = (
 )
 
 
-class FakeTransport:
+class FakeTransport(RecordedStreamTransport):
     def __init__(self, responses: dict[str, dict[str, object] | Exception]) -> None:
         self.responses = responses
 
@@ -121,9 +123,6 @@ class SpringerHtmlTableTests(unittest.TestCase):
         client = springer_provider.SpringerClient(transport=transport, env={})
         raw_payload = springer_provider.RawFulltextPayload(
             provider="springer",
-            source_url=SPRINGER_NATURE_LANDING_URL,
-            content_type="text/html",
-            body=b"<html><body><article><p>Figure 1 summarizes the basin response.</p></article></body></html>",
             content=springer_provider.ProviderContent(
                 route_kind="html",
                 source_url=SPRINGER_NATURE_LANDING_URL,
@@ -183,18 +182,18 @@ class SpringerHtmlTableTests(unittest.TestCase):
     ) -> None:
         self.assertIn(
             "supplementary information",
-            springer_html.SPRINGER_SUPPLEMENTARY_SECTION_TITLES,
+            _springer_assets.SPRINGER_SUPPLEMENTARY_SECTION_TITLES,
         )
         self.assertIn(
             "extended data figures and tables",
-            springer_html.SPRINGER_SUPPLEMENTARY_SECTION_TITLES,
+            _springer_assets.SPRINGER_SUPPLEMENTARY_SECTION_TITLES,
         )
         self.assertNotIn(
-            "references", springer_html.SPRINGER_SUPPLEMENTARY_SECTION_TITLES
+            "references", _springer_assets.SPRINGER_SUPPLEMENTARY_SECTION_TITLES
         )
         self.assertNotIn(
             "acknowledgements",
-            springer_html.SPRINGER_SUPPLEMENTARY_SECTION_TITLES,
+            _springer_assets.SPRINGER_SUPPLEMENTARY_SECTION_TITLES,
         )
 
     def _article_with_inline_table(
@@ -284,7 +283,9 @@ class SpringerHtmlTableTests(unittest.TestCase):
 
         attempt = self._prepare_generic_extended_table_attempt(responses)
 
-        self.assertIn(f"![Table 1]({table_image_url})", attempt.markdown_text)
+        self.assertIn(
+            f"![Extended Data Table 1]({table_image_url})", attempt.markdown_text
+        )
         self.assertIn(
             "**Extended Data Table 1.** Observed water yield at long-term lysimeter stations",
             attempt.markdown_text,
@@ -321,7 +322,9 @@ class SpringerHtmlTableTests(unittest.TestCase):
 
         attempt = self._prepare_generic_extended_table_attempt(responses)
 
-        self.assertIn(f"![Table 1]({table_image_url})", attempt.markdown_text)
+        self.assertIn(
+            f"![Extended Data Table 1]({table_image_url})", attempt.markdown_text
+        )
         self.assertEqual(len(attempt.inline_table_assets), 1)
         self.assertEqual(attempt.inline_table_assets[0].get("kind"), "table")
         self.assertEqual(
@@ -374,7 +377,7 @@ class SpringerHtmlTableTests(unittest.TestCase):
         attempt = self._prepare_generic_extended_table_attempt(responses)
 
         self.assertIn(
-            f"![Table 1]({GENERIC_EXTENDED_TABLE_ESM_IMAGE_URL})",
+            f"![Extended Data Table 1]({GENERIC_EXTENDED_TABLE_ESM_IMAGE_URL})",
             attempt.markdown_text,
         )
         self.assertNotIn(
@@ -784,9 +787,6 @@ def test_nature_body_all_scope_downloads_and_missing_evidence(tmp_path):
                 FetchEnvelope(
                     doi=metadata["doi"],
                     source=article.source,
-                    has_fulltext=True,
-                    content_kind="fulltext",
-                    has_abstract=True,
                     article=article,
                     quality=article.quality,
                     trace=payload.trace,

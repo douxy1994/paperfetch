@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-import unittest
-from unittest import mock
-from pathlib import Path
 import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
 
 from paper_fetch import publisher_identity
+from paper_fetch.providers._reference_doi import reference_doi_match
 from paper_fetch.providers.base import (
     ProviderClient,
     ProviderContent,
     ProviderFailure,
     RawFulltextPayload,
 )
-from paper_fetch.providers._reference_doi import reference_doi_match
 
 
 class PublisherIdentityTests(unittest.TestCase):
@@ -107,10 +108,12 @@ class PublisherIdentityTests(unittest.TestCase):
                 )
                 return RawFulltextPayload(
                     provider=self.name,
-                    source_url=content.source_url,
-                    content_type=content.content_type,
-                    body=content.body,
-                    content=content,
+                    content=replace(
+                        content,
+                        source_url=content.source_url,
+                        content_type=content.content_type,
+                        body=content.body,
+                    ),
                 )
 
             def download_related_assets(self, *args, **kwargs):

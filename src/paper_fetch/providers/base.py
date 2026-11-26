@@ -2,328 +2,50 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
 import importlib.util
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
 from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
-from ..quality.access_boundary import (
-    check_payload_paywall,
-    confirmed_paywall,
-)
-from ..asset_budget import use_asset_budget
-from ..artifacts import ArtifactStore
-from ..extraction.html import decode_html, render_html_markdown
-from ..failure import FailureDiagnostics
 from ..http import RequestFailure
-from ..models import ArticleModel, AssetProfile
-from ..metadata.types import ProviderMetadata
+from ..provider_catalog import PROVIDER_CATALOG, sources_by_provider
 from ..publisher_identity import normalize_doi, validate_extracted_identity
-from ..runtime import RuntimeContext
-from ..tracing import (
-    TraceEvent,
-    download_marker,
-    merge_trace,
-    trace_from_markers,
-)
-from ..utils import (
-    empty_asset_results,
-    extend_unique,
-    normalize_text,
-    provider_display_name,
-)
+from ..quality.access_boundary import CONFIRMED_PAYWALL
 from ..reason_codes import (
     ERROR,
     IDENTITY_MISMATCH,
-    NO_ACCESS,
-    NO_RESULT,
     NOT_CONFIGURED,
     NOT_SUPPORTED,
     OK,
     PARTIAL,
-    RATE_LIMITED,
     READY,
+)
+from ..tracing import TraceEvent, trace_event
+from ..utils import empty_asset_results, normalize_text, provider_display_name
+from ._errors import (
+    PreparedFetchResultPayload,
+    ProviderArtifacts,
+    ProviderContent,
+    ProviderFailure,
+    ProviderFetchResult,
+    ProviderStatusCheck,
+    ProviderStatusResult,
+    RawFulltextPayload,
+    build_provider_status_check,
+    combine_provider_failures,
+    map_request_failure,
+    provider_status_check_from_failure,
+    summarize_capability_status,
 )
 
 if TYPE_CHECKING:
+    from ..artifacts import ArtifactStore
+    from ..metadata.types import ProviderMetadata
+    from ..models import ArticleModel, AssetProfile
+    from ..runtime import RuntimeContext
+    from ._result import ResultAssemblyPolicy
     from ._waterfall import WaterfallStep
-
-
-class ProviderFailure(Exception):
-    """Provider-specific failure with a stable category."""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        retry_after_seconds: int | None = None,
-        missing_env: list[str] | None = None,
-        warnings: list[str] | None = None,
-        source_trail: list[str] | None = None,
-        trace: list[TraceEvent] | None = None,
-        diagnostics: FailureDiagnostics | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.retry_after_seconds = retry_after_seconds
-        self.missing_env = list(missing_env or [])
-        self.warnings = [str(item) for item in (warnings or []) if str(item).strip()]
-        self.source_trail = [
-            str(item) for item in (source_trail or []) if str(item).strip()
-        ]
-        self.trace = list(trace or [])
-        self.diagnostics = diagnostics or FailureDiagnostics()
-        self.provider = self.diagnostics.provider
-        self.route = self.diagnostics.route
-        self.stage = self.diagnostics.stage
-        self.http_status = self.diagnostics.http_status
-        self.error_category = self.diagnostics.error_category
-        self.retryable = self.diagnostics.retryable
-        self.details = dict(self.diagnostics.details)
-
-    def with_updates(self, **updates: Any) -> ProviderFailure:
-        values: dict[str, Any] = {
-            "code": self.code,
-            "message": self.message,
-            "retry_after_seconds": self.retry_after_seconds,
-            "missing_env": self.missing_env,
-            "warnings": self.warnings,
-            "source_trail": self.source_trail,
-            "trace": self.trace,
-            "diagnostics": self.diagnostics,
-        }
-        diagnostic_updates = {
-            key: updates.pop(key)
-            for key in (
-                "provider",
-                "route",
-                "stage",
-                "http_status",
-                "error_category",
-                "retryable",
-                "details",
-            )
-            if key in updates
-        }
-        if diagnostic_updates:
-            values["diagnostics"] = self.diagnostics.with_updates(**diagnostic_updates)
-        values.update(updates)
-        return ProviderFailure(**values)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ProviderContent:
-    route_kind: str
-    source_url: str
-    content_type: str
-    body: bytes
-    markdown_text: str | None = None
-    merged_metadata: Mapping[str, Any] | None = None
-    diagnostics: dict[str, Any] = field(default_factory=dict)
-    reason: str | None = None
-    fetcher: str | None = None
-    browser_context_seed: dict[str, Any] = field(default_factory=dict)
-    suggested_filename: str | None = None
-    html_failure_reason: str | None = None
-    html_failure_message: str | None = None
-    extracted_assets: list[dict[str, Any]] = field(default_factory=list)
-    needs_local_copy: bool = False
-    route_name: str | None = None
-
-
-@dataclass(frozen=True)
-class ProviderArtifacts:
-    assets: list[dict[str, Any]] = field(default_factory=list)
-    asset_failures: list[dict[str, Any]] = field(default_factory=list)
-    allow_related_assets: bool = True
-    text_only: bool = False
-    skip_warning: str | None = None
-    skip_trace: list[TraceEvent] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class ProviderFetchResult:
-    provider: str
-    article: ArticleModel
-    content: ProviderContent | None = None
-    warnings: list[str] = field(default_factory=list)
-    trace: list[TraceEvent] = field(default_factory=list)
-    artifacts: ProviderArtifacts = field(default_factory=ProviderArtifacts)
-
-
-@dataclass
-class PreparedFetchResultPayload:
-    raw_payload: RawFulltextPayload
-    provisional_article: ArticleModel | None = None
-    finalize_warnings: list[str] = field(default_factory=list)
-    result_warnings: list[str] | None = None
-    result_trace: list[TraceEvent] | None = None
-    context: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(init=False)
-class RawFulltextPayload:
-    """Provider payload whose full-text facts are owned by ``content``.
-
-    The legacy full-text keyword arguments remain as an explicit construction and
-    attribute projection for provider extensions. They are never stored on this
-    wrapper, so updates cannot diverge from ``ProviderContent``.
-    """
-
-    provider: str
-    content: ProviderContent
-    warnings: list[str] = field(default_factory=list)
-    trace: list[TraceEvent] = field(default_factory=list)
-
-    def __init__(
-        self,
-        provider: str,
-        source_url: str | None = None,
-        content_type: str | None = None,
-        body: bytes | None = None,
-        content: ProviderContent | None = None,
-        warnings: list[str] | None = None,
-        trace: list[TraceEvent] | None = None,
-        merged_metadata: Mapping[str, Any] | None = None,
-        needs_local_copy: bool | None = None,
-    ) -> None:
-        if content is None:
-            if source_url is None or content_type is None or body is None:
-                raise TypeError(
-                    "RawFulltextPayload requires content or the legacy "
-                    "source_url/content_type/body projection."
-                )
-            content = ProviderContent(
-                route_kind="raw",
-                source_url=source_url,
-                content_type=content_type,
-                body=body,
-                merged_metadata=merged_metadata,
-                needs_local_copy=bool(needs_local_copy),
-            )
-        elif any(value is not None for value in (source_url, content_type, body)):
-            content = replace(
-                content,
-                source_url=source_url if source_url is not None else content.source_url,
-                content_type=(
-                    content_type if content_type is not None else content.content_type
-                ),
-                body=body if body is not None else content.body,
-                merged_metadata=(
-                    merged_metadata
-                    if merged_metadata is not None
-                    else content.merged_metadata
-                ),
-                needs_local_copy=(
-                    needs_local_copy
-                    if needs_local_copy is not None
-                    else content.needs_local_copy
-                ),
-            )
-        elif merged_metadata is not None or needs_local_copy is not None:
-            content = replace(
-                content,
-                merged_metadata=(
-                    merged_metadata
-                    if merged_metadata is not None
-                    else content.merged_metadata
-                ),
-                needs_local_copy=(
-                    needs_local_copy
-                    if needs_local_copy is not None
-                    else content.needs_local_copy
-                ),
-            )
-        self.provider = provider
-        self.content = content
-        self.warnings = warnings if warnings is not None else []
-        self.trace = trace if trace is not None else []
-
-    @property
-    def source_url(self) -> str:
-        return self.content.source_url
-
-    @source_url.setter
-    def source_url(self, value: str) -> None:
-        self.content = replace(self.content, source_url=value)
-
-    @property
-    def content_type(self) -> str:
-        return self.content.content_type
-
-    @content_type.setter
-    def content_type(self, value: str) -> None:
-        self.content = replace(self.content, content_type=value)
-
-    @property
-    def body(self) -> bytes:
-        return self.content.body
-
-    @body.setter
-    def body(self, value: bytes) -> None:
-        self.content = replace(self.content, body=value)
-
-    @property
-    def merged_metadata(self) -> Mapping[str, Any] | None:
-        return self.content.merged_metadata
-
-    @merged_metadata.setter
-    def merged_metadata(self, value: Mapping[str, Any] | None) -> None:
-        self.content = replace(self.content, merged_metadata=value)
-
-    @property
-    def needs_local_copy(self) -> bool:
-        return self.content.needs_local_copy
-
-    @needs_local_copy.setter
-    def needs_local_copy(self, value: bool) -> None:
-        self.content = replace(self.content, needs_local_copy=value)
-
-
-@dataclass(frozen=True)
-class ProviderStatusCheck:
-    name: str
-    status: str
-    message: str
-    missing_env: list[str] = field(default_factory=list)
-    details: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class ProviderStatusResult:
-    provider: str
-    status: str
-    available: bool
-    official_provider: bool
-    missing_env: list[str] = field(default_factory=list)
-    notes: list[str] = field(default_factory=list)
-    checks: list[ProviderStatusCheck] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "provider": self.provider,
-            "status": self.status,
-            "available": self.available,
-            "official_provider": self.official_provider,
-            "missing_env": list(self.missing_env),
-            "notes": list(self.notes),
-            "checks": [check.to_dict() for check in self.checks],
-        }
-
-
-def _dedupe_strings(values: list[str] | tuple[str, ...] | None) -> list[str]:
-    deduped: list[str] = []
-    for raw_value in values or []:
-        value = str(raw_value or "").strip()
-        if value and value not in deduped:
-            deduped.append(value)
-    return deduped
 
 
 def _module_available(module_name: str) -> bool:
@@ -333,246 +55,14 @@ def _module_available(module_name: str) -> bool:
         return False
 
 
-def build_provider_status_check(
-    name: str,
-    status: str,
-    message: str,
-    *,
-    missing_env: list[str] | tuple[str, ...] | None = None,
-    details: Mapping[str, Any] | None = None,
-) -> ProviderStatusCheck:
-    return ProviderStatusCheck(
-        name=name,
-        status=status,
-        message=message,
-        missing_env=_dedupe_strings(list(missing_env or [])),
-        details=dict(details or {}),
-    )
-
-
-def provider_status_check_from_failure(
-    name: str,
-    failure: ProviderFailure,
-    *,
-    details: Mapping[str, Any] | None = None,
-) -> ProviderStatusCheck:
-    status = failure.code if failure.code in {NOT_CONFIGURED, RATE_LIMITED} else ERROR
-    merged_details = dict(details or {})
-    if failure.retry_after_seconds is not None:
-        merged_details["retry_after_seconds"] = failure.retry_after_seconds
-    return build_provider_status_check(
-        name,
-        status,
-        failure.message,
-        missing_env=failure.missing_env,
-        details=merged_details,
-    )
-
-
-def summarize_capability_status(
-    provider: str,
-    *,
-    official_provider: bool,
-    checks: list[ProviderStatusCheck],
-    notes: list[str] | None = None,
-) -> ProviderStatusResult:
-    deduped_notes = _dedupe_strings(list(notes or []))
-    missing_env: list[str] = []
-    ok_checks = 0
-    has_error = False
-    has_rate_limit = False
-    for check in checks:
-        if check.status == OK:
-            ok_checks += 1
-        elif check.status == ERROR:
-            has_error = True
-        elif check.status == RATE_LIMITED:
-            has_rate_limit = True
-        for name in check.missing_env:
-            if name not in missing_env:
-                missing_env.append(name)
-
-    available = ok_checks > 0
-    if has_error:
-        status = ERROR
-    elif has_rate_limit and ok_checks == 0:
-        status = RATE_LIMITED
-    elif checks and all(check.status == OK for check in checks):
-        status = READY
-    elif available:
-        status = PARTIAL
-    else:
-        status = NOT_CONFIGURED
-
-    return ProviderStatusResult(
-        provider=provider,
-        status=status,
-        available=available,
-        official_provider=official_provider,
-        missing_env=missing_env,
-        notes=deduped_notes,
-        checks=list(checks),
-    )
-
-
-def map_request_failure(
-    exc: RequestFailure,
-    *,
-    no_result_status_codes: set[int] | frozenset[int] | None = None,
-    no_result_messages: Mapping[int, str] | None = None,
-) -> ProviderFailure:
-    status_code = exc.status_code
-    if status_code is not None and status_code in (no_result_status_codes or set()):
-        message = normalize_text(
-            str((no_result_messages or {}).get(status_code) or "")
-        ) or str(exc)
-        return ProviderFailure(
-            NO_RESULT,
-            message,
-            diagnostics=FailureDiagnostics(
-                http_status=status_code,
-                error_category=str(exc.error_category or "") or None,
-                retryable=False,
-            ),
-        )
-    if status_code in {401, 403}:
-        return ProviderFailure(
-            NO_ACCESS,
-            str(exc),
-            diagnostics=FailureDiagnostics(
-                http_status=status_code,
-                error_category=str(exc.error_category or "") or None,
-                retryable=False,
-            ),
-        )
-    if status_code == 404:
-        return ProviderFailure(
-            NO_RESULT,
-            str(exc),
-            diagnostics=FailureDiagnostics(
-                http_status=status_code,
-                error_category=str(exc.error_category or "") or None,
-                retryable=False,
-            ),
-        )
-    if status_code == 429:
-        return ProviderFailure(
-            RATE_LIMITED,
-            str(exc),
-            retry_after_seconds=exc.retry_after_seconds,
-            diagnostics=FailureDiagnostics(
-                http_status=status_code,
-                error_category=RATE_LIMITED,
-                retryable=True,
-            ),
-        )
-    if status_code in {400, 406, 422}:
-        return ProviderFailure(
-            ERROR,
-            str(exc),
-            diagnostics=FailureDiagnostics(
-                http_status=status_code,
-                error_category=str(exc.error_category or "") or None,
-                retryable=False,
-            ),
-        )
-    if status_code is None:
-        category = str(exc.error_category or "") or None
-        return ProviderFailure(
-            ERROR,
-            str(exc),
-            diagnostics=FailureDiagnostics(
-                error_category=category,
-                retryable=category
-                in {
-                    "timeout",
-                    "dns_error",
-                    "connection_reset",
-                    "connection_closed",
-                    "network_error",
-                },
-            ),
-        )
-    if status_code >= 500:
-        return ProviderFailure(
-            ERROR,
-            str(exc),
-            diagnostics=FailureDiagnostics(
-                http_status=status_code,
-                error_category=str(exc.error_category or "") or None,
-                retryable=True,
-            ),
-        )
-    return ProviderFailure(
-        ERROR,
-        str(exc),
-        diagnostics=FailureDiagnostics(
-            http_status=status_code,
-            error_category=str(exc.error_category or "") or None,
-            retryable=False,
-        ),
-    )
-
-
-def combine_provider_failures(
-    failures: list[tuple[str, ProviderFailure]],
-) -> ProviderFailure:
-    if not failures:
-        return ProviderFailure(
-            NO_RESULT,
-            "Provider waterfall did not record any retrieval failures.",
-        )
-
-    priority = {
-        NO_ACCESS: 0,
-        NO_RESULT: 1,
-        IDENTITY_MISMATCH: 1,
-        RATE_LIMITED: 2,
-        ERROR: 3,
-        NOT_CONFIGURED: 4,
-        NOT_SUPPORTED: 5,
-    }
-    selected_label, selected_failure = min(
-        failures,
-        key=lambda item: priority.get(item[1].code, 99),
-    )
-    message = "; ".join(f"{label}: {failure.message}" for label, failure in failures)
-    if len(failures) == 1:
-        message = f"{selected_label}: {selected_failure.message}"
-    missing_env: list[str] = []
-    warnings: list[str] = []
-    source_trail: list[str] = []
-    retry_after_values: list[int] = []
-    trace: list[TraceEvent] = []
-    for _label, failure in failures:
-        extend_unique(missing_env, failure.missing_env)
-        extend_unique(warnings, failure.warnings)
-        extend_unique(source_trail, failure.source_trail)
-        trace = merge_trace(trace, failure.trace)
-        if failure.retry_after_seconds is not None:
-            retry_after_values.append(failure.retry_after_seconds)
-    return selected_failure.with_updates(
-        message=message,
-        retry_after_seconds=max(retry_after_values) if retry_after_values else None,
-        missing_env=missing_env,
-        warnings=warnings,
-        source_trail=source_trail,
-        trace=trace,
-    )
-
-
 def restricted_provider_result(
     provider: str, metadata: Mapping[str, Any], failure: Any
-):
-    from typing import cast
+) -> ProviderFetchResult:
     from ..models import metadata_only_article
-    from ..models.schema import SourceKind
     from ..models.quality import apply_quality_assessment
-    from ..provider_catalog import sources_by_provider
-    from ..quality.access_boundary import CONFIRMED_PAYWALL
-    from ..tracing import trace_event
+    from ..models.schema import SourceKind
 
-    details = dict(failure.details)
+    details = dict(failure.diagnostics.details)
     received_html = str(details.pop("received_html", "") or "")
     merged = dict(metadata)
     merged.update(
@@ -584,7 +74,8 @@ def restricted_provider_result(
     )
     sources = sorted(sources_by_provider().get(provider, {"crossref_meta"}))
     source = next(
-        (source for source in sources if not source.endswith("_pdf")), sources[0]
+        (candidate for candidate in sources if not candidate.endswith("_pdf")),
+        sources[0],
     )
     trace = [
         *failure.trace,
@@ -600,7 +91,9 @@ def restricted_provider_result(
         trace=trace,
     )
     apply_quality_assessment(article, availability_diagnostics=details)
-    article.quality.source_trail.append(CONFIRMED_PAYWALL)
+    article.trace.append(
+        trace_event("fulltext", provider, "fail", code=CONFIRMED_PAYWALL)
+    )
     evidence = details[CONFIRMED_PAYWALL]
     content = ProviderContent(
         route_kind="html" if received_html else "metadata",
@@ -656,149 +149,33 @@ class ProviderClient:
         artifact_store: ArtifactStore | None = None,
         context: RuntimeContext | None = None,
     ) -> ProviderFetchResult:
-        owns_context = context is None
-        context = self._runtime_context(context, output_dir=output_dir)
-        active_artifact_store = artifact_store or ArtifactStore.from_download_dir(
-            output_dir
+        from ._result import assemble_provider_result
+
+        return assemble_provider_result(
+            self,
+            doi,
+            metadata,
+            output_dir,
+            asset_profile=asset_profile,
+            artifact_store=artifact_store,
+            context=context,
         )
-        asset_output_dir = active_artifact_store.asset_download_dir
-        previous_asset_profile = context.asset_profile
-        context.asset_profile = asset_profile
-        try:
-            prepared = self.prepare_fetch_result_payload(
-                doi, metadata, asset_profile=asset_profile, context=context
-            )
-            checked_input = check_payload_paywall(
-                prepared.raw_payload, {**metadata, "doi": doi}, context=context
-            )
-            prepared = self.maybe_recover_fetch_result_payload(
-                doi,
-                metadata,
-                prepared,
-                asset_profile=asset_profile,
-                context=context,
-            )
-            prepared.raw_payload = self.ensure_html_markdown(
-                prepared.raw_payload, metadata, context=context
-            )
-            prepared.raw_payload = self.validate_raw_payload_identity(
-                doi, metadata, prepared.raw_payload
-            )
-            raw_payload = prepared.raw_payload
-            checked_input = check_payload_paywall(
-                raw_payload,
-                {**metadata, "doi": doi},
-                context=context,
-                checked_input=checked_input,
-            )
-            # Assembly can expose an access restriction absent from the initial payload.
-            if prepared.provisional_article is None:
-                prepared.provisional_article = self.to_article_model(
-                    metadata, raw_payload, context=context
-                )
-            checked_input = check_payload_paywall(
-                raw_payload,
-                {**metadata, "doi": doi},
-                context=context,
-                checked_input=checked_input,
-            )
-            assembled_content = raw_payload.content
-            artifact_policy = self.describe_artifacts(raw_payload)
-            downloaded_assets: list[Mapping[str, Any]] = []
-            asset_failures: list[Mapping[str, Any]] = []
-            warnings = list(
-                prepared.result_warnings
-                if prepared.result_warnings is not None
-                else raw_payload.warnings
-            )
-            trace = list(
-                prepared.result_trace
-                if prepared.result_trace is not None
-                else raw_payload.trace
-            )
-            if (
-                asset_output_dir is not None
-                and asset_profile != "none"
-                and artifact_policy.allow_related_assets
-                and self.should_download_related_assets_for_result(
-                    raw_payload,
-                    provisional_article=prepared.provisional_article,
-                )
-            ):
-                try:
-                    with use_asset_budget(context.asset_budget):
-                        asset_results = self.download_related_assets(
-                            doi,
-                            metadata,
-                            raw_payload,
-                            asset_output_dir,
-                            asset_profile=asset_profile,
-                            context=context,
-                        )
-                    downloaded_assets = list(asset_results.get("assets") or [])
-                    asset_failures = list(asset_results.get("asset_failures") or [])
-                except ProviderFailure as exc:
-                    warnings.append(self.asset_download_failure_warning(exc))
-                    trace.extend(
-                        trace_from_markers(
-                            [download_marker(f"{self.name}_assets_failed")]
-                        )
-                    )
-                except (RequestFailure, OSError) as exc:
-                    warnings.append(self.asset_download_failure_warning(exc))
-                    trace.extend(
-                        trace_from_markers(
-                            [download_marker(f"{self.name}_assets_failed")]
-                        )
-                    )
-            if (
-                prepared.provisional_article is not None
-                and raw_payload.content is assembled_content
-                and not downloaded_assets
-                and not asset_failures
-            ):
-                article = prepared.provisional_article
-            else:
-                article = self.to_article_model(
-                    metadata,
-                    raw_payload,
-                    downloaded_assets=downloaded_assets,
-                    asset_failures=asset_failures,
-                    context=context,
-                )
-            article = self.finalize_fetch_result_article(
-                article,
-                raw_payload=raw_payload,
-                provisional_article=prepared.provisional_article,
-                finalize_warnings=prepared.finalize_warnings,
-            )
-            artifacts = self.describe_artifacts(
-                raw_payload,
-                downloaded_assets=downloaded_assets,
-                asset_failures=asset_failures,
-            )
-            return ProviderFetchResult(
-                provider=raw_payload.provider or self.name,
-                article=article,
-                content=raw_payload.content,
-                warnings=warnings,
-                trace=list(trace or trace_from_markers(article.quality.source_trail)),
-                artifacts=artifacts,
-            )
-        except ProviderFailure as exc:
-            if not confirmed_paywall(exc):
-                raise
-            return restricted_provider_result(self.name, {**metadata, "doi": doi}, exc)
-        finally:
-            context.asset_profile = previous_asset_profile
-            if owns_context:
-                context.close()
+
+    def result_assembly_policy(self) -> ResultAssemblyPolicy:
+        from ._result import ResultAssemblyPolicy
+
+        return ResultAssemblyPolicy()
+
+    def result_provider_name(self, raw_payload: RawFulltextPayload) -> str:
+        return raw_payload.provider or self.name
 
     def _runtime_context(
         self, context: RuntimeContext | None, *, output_dir: Path | None = None
     ) -> RuntimeContext:
         if context is not None:
             return context
+        from ..runtime import RuntimeContext
+
         return RuntimeContext(
             env=getattr(self, "env", {}) or {},
             transport=getattr(self, "transport", None),
@@ -814,6 +191,8 @@ class ProviderClient:
         context: RuntimeContext,
     ) -> tuple[str, Mapping[str, Any]]:
         del metadata, context
+        from ..extraction.html import render_html_markdown
+
         return render_html_markdown(html_text, source_url), {
             "html_to_markdown": {
                 "provider": self.name,
@@ -835,6 +214,8 @@ class ProviderClient:
             return raw_payload
         if normalize_text(content.markdown_text):
             return raw_payload
+
+        from ..extraction.html import decode_html
 
         html_text = decode_html(
             bytes(content.body or b""),
@@ -1040,11 +421,8 @@ class ProviderClient:
         return empty_asset_results()
 
     def probe_status(self) -> ProviderStatusResult:
-        from ._registry import provider_bundle
-
-        try:
-            catalog = provider_bundle(self.name).catalog
-        except KeyError as exc:
+        catalog = PROVIDER_CATALOG.get(str(self.name or "").strip().lower())
+        if catalog is None:
             return ProviderStatusResult(
                 provider=self.name,
                 status=ERROR,
@@ -1055,7 +433,7 @@ class ProviderClient:
                     build_provider_status_check(
                         "provider_catalog",
                         ERROR,
-                        str(exc),
+                        f"Unknown provider bundle: {self.name!r}",
                     )
                 ],
             )
@@ -1106,7 +484,6 @@ class ProviderClient:
                 )
             )
 
-        if has_browser_route:
             from .browser_runtime.api import probe_runtime_status
 
             runtime_status = probe_runtime_status(env, provider=self.name)
@@ -1193,17 +570,21 @@ class ProviderClient:
             checks=checks,
         )
 
-    def status(self, env: Mapping[str, str] | None = None) -> ProviderStatusResult:
-        previous_env: Any = getattr(self, "env", None)
-        had_env = hasattr(self, "env")
-        if env is not None:
-            self.env = dict(env)
-        try:
-            result = self.probe_status()
-        finally:
-            if env is not None:
-                if had_env:
-                    self.env = previous_env
-                else:
-                    delattr(self, "env")
-        return replace(result, status=result.status.upper())
+
+__all__ = [
+    "PreparedFetchResultPayload",
+    "ProviderArtifacts",
+    "ProviderClient",
+    "ProviderContent",
+    "ProviderFailure",
+    "ProviderFetchResult",
+    "ProviderStatusCheck",
+    "ProviderStatusResult",
+    "RawFulltextPayload",
+    "build_provider_status_check",
+    "combine_provider_failures",
+    "map_request_failure",
+    "provider_status_check_from_failure",
+    "restricted_provider_result",
+    "summarize_capability_status",
+]

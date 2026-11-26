@@ -1,41 +1,38 @@
 from __future__ import annotations
-import pytest
-from tests.golden_criteria import golden_criteria_asset
-from paper_fetch.providers.atypon_browser_workflow import (
-    asset_scopes as atypon_browser_workflow_asset_scopes,
-)
-import paper_fetch.providers._wiley_html as wiley_html
-from paper_fetch.providers import _springer_html as springer_html
-from paper_fetch.http import HttpTransport
-from paper_fetch.extraction.html import assets as html_assets
-from bs4 import BeautifulSoup
-from pathlib import Path
-import unittest
+
 import tempfile
-from tests.golden_criteria import golden_criteria_scenario_asset
-from paper_fetch.extraction.html.formula_rules import (
-    looks_like_formula_image,
-)
-from paper_fetch.extraction.html import _metadata as html_metadata
 import threading
 import time
+import unittest
+from pathlib import Path
 from unittest import mock
+
+import pytest
+from bs4 import BeautifulSoup
+
+import paper_fetch.providers._wiley_html as wiley_html
 from paper_fetch.common_patterns import (
     FIGURE_LABEL_PATTERN,
     TABLE_LABEL_PATTERN,
     is_extended_data_prefix,
     table_label_prefix_for_match,
 )
+from paper_fetch.extraction.html import _metadata as html_metadata
 from paper_fetch.extraction.html import _runtime as html_runtime
+from paper_fetch.extraction.html import assets as html_assets
 from paper_fetch.extraction.html import shared as html_shared
 from paper_fetch.extraction.html.assets.figures import _tag_class_tokens
 from paper_fetch.extraction.html.cleanup_policy import classify_markdown_cleanup_line
 from paper_fetch.extraction.html.formula_rules import (
-    GENERIC_FORMULA_CONTAINER_TOKENS,
     GENERIC_DISPLAY_FORMULA_SELECTORS,
-    _class_tokens as _formula_class_tokens,
+    GENERIC_FORMULA_CONTAINER_TOKENS,
     formula_heading_for_image,
+    looks_like_formula_image,
 )
+from paper_fetch.extraction.html.formula_rules import (
+    _class_tokens as _formula_class_tokens,
+)
+from paper_fetch.extraction.html.inline import normalize_html_inline_text
 from paper_fetch.extraction.html.provider_rules import (
     availability_rules_for_provider,
     cleanup_policy_for_profile,
@@ -49,24 +46,32 @@ from paper_fetch.extraction.html.provider_rules import (
     provider_html_rules,
     provider_supplementary_text_tokens,
 )
-from paper_fetch.extraction.html.inline import normalize_html_inline_text
+from paper_fetch.extraction.html.tables import render_table_markdown
 from paper_fetch.extraction.markdown_render.figures import (
     _html_class_tokens as _markdown_figure_class_tokens,
+)
+from paper_fetch.extraction.markdown_render.figures import (
     is_html_figure_container,
 )
-from paper_fetch.extraction.html.tables import render_table_markdown
-from paper_fetch.image_tools import ImageConversionFailure, SourceImageConversion
+from paper_fetch.http import HttpTransport
+from paper_fetch.image_tools import ImageConversionFailure, SourceImagePathConversion
+from paper_fetch.providers import _springer_assets
 from paper_fetch.providers._html_section_markdown import (
     render_clean_text_from_html,
     render_container_markdown,
     render_heading_text_from_html,
 )
 from paper_fetch.providers.atypon_browser_workflow import (
+    asset_scopes as atypon_browser_workflow_asset_scopes,
+)
+from paper_fetch.providers.atypon_browser_workflow import (
     profile as atypon_browser_workflow_profile,
 )
+from tests.golden_criteria import golden_criteria_asset, golden_criteria_scenario_asset
+from tests.support.transport import RecordedStreamTransport
 
 
-class _DelayedAssetTransport(HttpTransport):
+class _DelayedAssetTransport(RecordedStreamTransport, HttpTransport):
     def __init__(self, delays: dict[str, float]) -> None:
         self.delays = delays
         self.active = 0
@@ -91,7 +96,7 @@ class _DelayedAssetTransport(HttpTransport):
                 self.active -= 1
 
 
-class _StaticAssetTransport(HttpTransport):
+class _StaticAssetTransport(RecordedStreamTransport, HttpTransport):
     def __init__(self, responses: dict[tuple[str, str], dict[str, object]]) -> None:
         self.responses = responses
         self.calls: list[dict[str, object]] = []
@@ -206,7 +211,7 @@ class SharedHtmlHelperTests(unittest.TestCase):
         self.assertEqual(metadata["authors"], ["Alice Example", "Bob Example"])
         self.assertEqual(metadata["doi"], "10.1234/example")
         self.assertEqual(metadata["journal_title"], "Journal of HTML")
-        self.assertEqual(metadata["published"], "2026-01-15")
+        self.assertEqual(metadata["publication_dates"][0]["value"], "2026-01-15")
 
     def test_extract_figure_assets_reads_generic_figure_blocks(self) -> None:
         html = """
@@ -1087,13 +1092,17 @@ class SharedHtmlHelperTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch(
-                "paper_fetch.extraction.html.assets.download.convert_source_image_response_to_png",
-                return_value=SourceImageConversion(
-                    body=converted_body,
-                    content_type="image/png",
-                    source_format="eps",
-                    tool="ghostscript",
-                ),
+                "paper_fetch.extraction.html.assets.download.convert_source_image_path_to_png",
+                side_effect=lambda source, destination, **kwargs: (
+                    destination.write_bytes(converted_body),
+                    SourceImagePathConversion(
+                        path=destination,
+                        content_type="image/png",
+                        source_format="eps",
+                        tool="ghostscript",
+                        output_bytes=len(converted_body),
+                    ),
+                )[1],
             ) as converter,
         ):
             result = html_assets.download_assets(
@@ -1167,7 +1176,7 @@ class SharedHtmlHelperTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch(
-                "paper_fetch.extraction.html.assets.download.convert_source_image_response_to_png",
+                "paper_fetch.extraction.html.assets.download.convert_source_image_path_to_png",
                 side_effect=ImageConversionFailure("missing ghostscript"),
             ) as converter,
         ):
@@ -1221,7 +1230,7 @@ class SharedHtmlHelperTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             mock.patch(
-                "paper_fetch.extraction.html.assets.download.convert_source_image_response_to_png",
+                "paper_fetch.extraction.html.assets.download.convert_source_image_path_to_png",
                 side_effect=ImageConversionFailure(
                     "missing ghostscript",
                     reason_code="image_conversion_backend_missing",
@@ -2280,7 +2289,7 @@ Learn more
             "</div>"
         )
 
-        assets = springer_html.extract_scoped_html_assets(
+        assets = _springer_assets.extract_scoped_html_assets(
             html,
             "https://www.nature.com/articles/example",
             asset_profile="body",

@@ -1,38 +1,41 @@
 from __future__ import annotations
-from tests.support.asset_budget import _FakeStreamResponse
-from dataclasses import replace
-from io import BytesIO
-from pathlib import Path
+
 import gzip
 import sys
 import threading
 import types
-import zlib
 import zipfile
+import zlib
+from dataclasses import replace
+from io import BytesIO
+from pathlib import Path
+
 import pytest
-from paper_fetch.extraction.html.assets import download as asset_download_module
+
 from paper_fetch.asset_budget import (
-    AssetBudget,
-    AssetBudgetExceeded,
     DEFAULT_ASSET_MAX_BYTES_PER_ASSET,
     DEFAULT_ASSET_MAX_BYTES_TOTAL,
     DEFAULT_ASSET_MAX_CONCURRENCY,
     DEFAULT_ASSET_MAX_FILES,
     DEFAULT_ASSET_MAX_PIXELS,
+    AssetBudget,
+    AssetBudgetExceeded,
 )
-from paper_fetch.http import HttpRequestPolicy, HttpStreamOptions, HttpTransport
-from paper_fetch.http.errors import RequestFailure
-from paper_fetch.image_tools import SourceImagePathConversion
 from paper_fetch.extraction.html.assets import (
     FIGURE_KIND,
     SUPPLEMENTARY_KIND,
     AssetDownloadOptions,
     download_assets,
 )
+from paper_fetch.extraction.html.assets import download as asset_download_module
 from paper_fetch.extraction.html.assets.state import (
     AssetDownloadResolution,
     resolve_and_collect_downloads_as_completed,
 )
+from paper_fetch.http import HttpRequestPolicy, HttpStreamOptions, HttpTransport
+from paper_fetch.http.errors import RequestFailure
+from paper_fetch.image_tools import SourceImagePathConversion
+from paper_fetch.providers import _arxiv_assets
 from paper_fetch.reason_codes import (
     ASSET_BYTES_PER_ASSET_EXCEEDED,
     ASSET_BYTES_TOTAL_EXCEEDED,
@@ -41,8 +44,8 @@ from paper_fetch.reason_codes import (
     ASSET_FILE_LIMIT_EXCEEDED,
     ASSET_PIXEL_LIMIT_EXCEEDED,
 )
-from paper_fetch.providers import _arxiv_assets
 from paper_fetch.runtime import RuntimeContext
+from tests.support.asset_budget import _FakeStreamResponse
 
 
 def _transport_with_response(
@@ -548,7 +551,10 @@ def test_stream_retry_count_is_not_multiplied_by_transport_layer(
         raise TimeoutError("timed out")
 
     monkeypatch.setattr(transport, "_perform_request", fail)
-    monkeypatch.setattr(transport, "_cancellable_sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "paper_fetch.extraction.html.assets.streaming._cancellable_retry_sleep",
+        lambda _seconds, **_kwargs: 0.0,
+    )
 
     result = _download_one_streamed_supplementary(
         transport,
@@ -604,7 +610,10 @@ def test_partial_body_retry_uses_fresh_staging_and_rolls_back_bytes(
 
     monkeypatch.setattr(transport, "_perform_request", perform)
     monkeypatch.setattr(transport, "stream_to_file", record_stream)
-    monkeypatch.setattr(transport, "_cancellable_sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "paper_fetch.extraction.html.assets.streaming._cancellable_retry_sleep",
+        lambda _seconds, **_kwargs: 0.0,
+    )
     budget = AssetBudget(max_files=2, max_bytes_per_asset=16, max_bytes_total=16)
 
     result = _download_one_streamed_supplementary(
@@ -1045,7 +1054,6 @@ _SMALL_PNG = (
 class _SessionReuseTransport:
     def __init__(self) -> None:
         self.cancelled = False
-        self._streaming_ready = True
         self.seed_urls: list[str] = []
 
     def request(self, method: str, url: str, **_kwargs: object) -> dict[str, object]:
@@ -1572,3 +1580,86 @@ def test_streamed_tiff_conversion_publishes_source_and_png_with_one_budget(
     assert budget.snapshot()["retained_bytes"] == len(converted_payload) + len(
         transport.source_payload
     )
+
+
+def test_typed_conversion_resources_share_ownership_and_rollback_on_save_error(
+    tmp_path,
+):
+    from paper_fetch.extraction.html.assets.state import (
+        AssetBinaryPayload,
+        AssetDownloadAttempt,
+        AssetDownloadCandidate,
+        AssetFetchResponse,
+        resolution_from_attempt,
+    )
+
+    budget = AssetBudget(max_files=2, max_bytes_total=20)
+    original = tmp_path / "source.part"
+    converted = tmp_path / "converted.part"
+    original.write_bytes(b"source")
+    converted.write_bytes(b"png")
+    source_reservation = budget.reserve()
+    source_reservation.register_staging(original)
+    source_reservation.consume(6)
+    converted_reservation = budget.reserve()
+    converted_reservation.register_staging(converted)
+    converted_reservation.consume(3)
+    response = AssetFetchResponse(
+        payload=AssetBinaryPayload(
+            staging_path=converted,
+            downloaded_bytes=3,
+            reservation=converted_reservation,
+        ),
+        original_payload=AssetBinaryPayload(
+            staging_path=original, downloaded_bytes=6, reservation=source_reservation
+        ),
+    )
+    attempt = AssetDownloadAttempt(
+        candidate=AssetDownloadCandidate("https://example.test/a"), response=response
+    )
+    resolution = resolution_from_attempt(asset={"kind": "figure"}, attempt=attempt)
+    assert resolution.response.payload is attempt.response.payload
+    assert resolution.reservation is attempt.reservation is converted_reservation
+
+    def save(_resolved):
+        raise OSError("publish failed")
+
+    with pytest.raises(OSError, match="publish failed"):
+        resolve_and_collect_downloads_as_completed(
+            [{}],
+            resolver=lambda _: resolution,
+            saver=save,
+            asset_download_concurrency=1,
+            asset_budget=budget,
+        )
+    assert not original.exists() and not converted.exists()
+    assert budget.snapshot()["reserved_bytes"] == 0
+
+
+def test_unstaged_conversion_and_save_require_staged_payload(tmp_path):
+    from paper_fetch.extraction.html.assets.state import (
+        AssetDownloadFailure,
+        AssetFetchResponse,
+    )
+
+    source = b"%!PS-Adobe-3.0 EPSF-3.0\nsource"
+    response = AssetFetchResponse.from_mapping(
+        {"body": source, "headers": {"content-type": "application/postscript"}}
+    )
+    converted, source_format = asset_download_module._converted_figure_response(
+        response, source_url="https://example.test/figure.eps"
+    )
+    assert source_format == ""
+    assert converted.original_payload is None
+    saved = asset_download_module.save_asset_resolution(
+        FIGURE_KIND,
+        AssetDownloadResolution(
+            asset={"kind": "figure"},
+            response=converted,
+            source_url="https://example.test/figure.eps",
+        ),
+        asset_dir=tmp_path,
+        used_names_by_dir={},
+    )
+    assert isinstance(saved, AssetDownloadFailure)
+    assert saved.diagnostic["reason"] == "empty_response_body"

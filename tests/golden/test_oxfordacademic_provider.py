@@ -1,18 +1,20 @@
 from __future__ import annotations
-from tests.support.markdown_presentation import visible_markdown
+
 import re
+from dataclasses import replace
 from pathlib import Path
-from tests.golden_criteria import golden_criteria_asset
+
+from paper_fetch.http import HttpTransport
+from paper_fetch.providers import _oxfordacademic_html
+from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
+from paper_fetch.providers.oxfordacademic import OxfordAcademicClient
 from tests.golden_corpus import (
     build_article_from_fixture,
     golden_corpus_fixture_for_doi,
 )
-from paper_fetch.http import HttpTransport
-from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
-from paper_fetch.providers import _oxfordacademic_html
-from paper_fetch.providers.oxfordacademic import OxfordAcademicClient
+from tests.golden_criteria import golden_criteria_asset
 from tests.support.captured_images import download_captured_images
-
+from tests.support.markdown_presentation import visible_markdown
 
 HTML_DOI = "10.1093/bioinformatics/btaa161"
 FIGURE_DOI = "10.1093/bioinformatics/btaa823"
@@ -64,17 +66,19 @@ def test_html_fixture_localizes_all_preview_images_without_duplicates(
     downloaded_assets = download_captured_images(FIGURE_DOI, figures, tmp_path)
     raw_payload = RawFulltextPayload(
         provider="oxfordacademic",
-        source_url=source_url,
-        content_type="text/html",
-        body=html_text.encode("utf-8"),
-        content=ProviderContent(
-            route_kind="html",
+        content=replace(
+            ProviderContent(
+                route_kind="html",
+                source_url=source_url,
+                content_type="text/html",
+                body=html_text.encode("utf-8"),
+                markdown_text=extraction.markdown_text,
+                merged_metadata=extraction.metadata,
+                extracted_assets=extraction.extracted_assets,
+            ),
             source_url=source_url,
             content_type="text/html",
             body=html_text.encode("utf-8"),
-            markdown_text=extraction.markdown_text,
-            merged_metadata=extraction.metadata,
-            extracted_assets=extraction.extracted_assets,
         ),
     )
 

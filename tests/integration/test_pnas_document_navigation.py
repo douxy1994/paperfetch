@@ -2,16 +2,18 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from paper_fetch.providers import _playwright_browser, pnas
+from paper_fetch.providers import pnas
 from paper_fetch.providers.browser_runtime import (
     BrowserHtmlFetchOptions,
     BrowserHtmlReadiness,
     BrowserRuntimeConfig,
     BrowserRuntimeFailure,
+    html_fetcher,
 )
 from tests._environment import PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR
 
@@ -40,17 +42,21 @@ def test_pnas_uses_completed_document_and_waits_for_each_candidate(
     monkeypatch.setattr(utils, "get_path", lambda file: str(version_file.parent / file))
     # Keep all network interception in this offline context. Sidebar blocking has
     # its own contract; a page route's continue_ would bypass context fixtures.
-    from dataclasses import replace
-    from paper_fetch import provider_catalog
 
-    bundles = dict(provider_catalog.PROVIDER_BUNDLE_MAP)
-    bundles["pnas"] = replace(
+    from paper_fetch.providers import _registry
+
+    original_bundle = _registry.provider_bundle
+    pnas_bundle = replace(
         pnas.PROVIDER_BUNDLE,
         browser_page_policy=replace(
             pnas.PROVIDER_BUNDLE.browser_page_policy, empty_request=None
         ),
     )
-    monkeypatch.setattr(provider_catalog, "PROVIDER_BUNDLE_MAP", bundles)
+    monkeypatch.setattr(
+        _registry,
+        "provider_bundle",
+        lambda name: pnas_bundle if name == "pnas" else original_bundle(name),
+    )
     doi = "10.1073/example"
     url = f"https://www.pnas.org/doi/full/{doi}"
     alternate = f"https://www.pnas.org/doi/{doi}"
@@ -86,7 +92,7 @@ def test_pnas_uses_completed_document_and_waits_for_each_candidate(
         context = browser.new_context()
         context.route("**/*", serve)
         monkeypatch.setattr(
-            _playwright_browser,
+            html_fetcher,
             "open_browser_context",
             lambda *args, **kwargs: (None, context),
         )
@@ -98,7 +104,6 @@ def test_pnas_uses_completed_document_and_waits_for_each_candidate(
                 artifact_dir=tmp_path,
                 headless=True,
                 user_agent=None,
-                persist_storage_state=False,
             ),
             max_timeout_ms=15000,
             wait_seconds=0,
@@ -107,9 +112,9 @@ def test_pnas_uses_completed_document_and_waits_for_each_candidate(
         )
         if scenario == "denied":
             with pytest.raises(BrowserRuntimeFailure):
-                _playwright_browser.fetch_html_with_playwright([url], **kwargs)
+                html_fetcher.fetch_browser_html([url], **kwargs)
             return
-        result = _playwright_browser.fetch_html_with_playwright(
+        result = html_fetcher.fetch_browser_html(
             [url, alternate] if scenario == "next_candidate" else [url], **kwargs
         )
         assert result.response_status == 200
@@ -169,11 +174,7 @@ def test_pnas_readiness_samples_body_text_without_layout_resets(monkeypatch, sce
     ) as browser:
         page = browser.new_page()
         if scenario == "delayed":
-            page.set_content(
-                '<body><script>setTimeout(() => document.body.insertAdjacentHTML("beforeend", '
-                + json.dumps(body)
-                + "), 200)</script></body>"
-            )
+            page.set_content("<body></body>")
         elif scenario in {"challenge", "denied"}:
             page.set_content(
                 "<title>Just a moment...</title><body>Checking your browser</body>"
@@ -199,6 +200,11 @@ def test_pnas_readiness_samples_body_text_without_layout_resets(monkeypatch, sce
                     )
                 result = page.evaluate(script, args)
                 samples.append(result)
+                if scenario == "delayed" and len(samples) == 1:
+                    page.evaluate(
+                        "body => setTimeout(() => document.body.insertAdjacentHTML('beforeend', body), 200)",
+                        body,
+                    )
                 return result
 
             def wait_for_timeout(self, milliseconds):

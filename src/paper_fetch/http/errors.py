@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import socket
 import ssl
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from enum import StrEnum
-from collections.abc import Mapping
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 
 import urllib3
+
+from .cache import redact_url_for_cache
 
 
 class RequestErrorCategory(StrEnum):
     """Stable transport-level category for network failures."""
 
+    UNKNOWN = "unknown"
     NETWORK_ERROR = "network_error"
     TIMEOUT = "timeout"
     TLS_ERROR = "tls_error"
@@ -41,6 +44,7 @@ class RequestFailure(Exception):
         retry_after_seconds: int | None = None,
         error_category: RequestErrorCategory | str | None = None,
         reason_code: str | None = None,
+        retryable: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -49,6 +53,7 @@ class RequestFailure(Exception):
         self.url = url
         self.retry_after_seconds = retry_after_seconds
         self.error_category = _normalize_request_error_category(error_category)
+        self.retryable = retryable
         # Additive detail for callers that expose machine-readable diagnostics.
         # General HTTP consumers can continue to use ``error_category``.
         self.reason_code = str(reason_code or "").strip()
@@ -74,8 +79,6 @@ class RequestCancelledError(Exception):
 def build_http_error_message(
     status_code: int | None, url: str, *, retry_after_seconds: int | None = None
 ) -> str:
-    from .cache import redact_url_for_cache
-
     message = f"HTTP {status_code} for {redact_url_for_cache(url)}"
     if retry_after_seconds is not None:
         message += f" (Retry-After: {retry_after_seconds}s)"
@@ -103,9 +106,7 @@ def iter_network_error_causes(exc: Exception) -> Iterator[BaseException]:
 
 def is_timeout_network_error(exc: Exception) -> bool:
     return any(
-        isinstance(
-            item, (socket.timeout, TimeoutError, urllib3.exceptions.TimeoutError)
-        )
+        isinstance(item, TimeoutError | urllib3.exceptions.TimeoutError)
         for item in iter_network_error_causes(exc)
     )
 
@@ -115,34 +116,64 @@ def classify_network_error(exc: Exception) -> RequestErrorCategory:
 
     causes = list(iter_network_error_causes(exc))
     if any(
-        isinstance(
-            item, (socket.timeout, TimeoutError, urllib3.exceptions.TimeoutError)
-        )
+        isinstance(item, TimeoutError | urllib3.exceptions.TimeoutError)
         for item in causes
     ):
         return RequestErrorCategory.TIMEOUT
     if any(
-        isinstance(item, (ssl.SSLError, urllib3.exceptions.SSLError)) for item in causes
+        isinstance(item, ssl.SSLError | urllib3.exceptions.SSLError) for item in causes
     ):
         return RequestErrorCategory.TLS_ERROR
     if any(isinstance(item, socket.gaierror) for item in causes):
         return RequestErrorCategory.DNS_ERROR
 
-    text = " ".join(str(item).lower() for item in causes if str(item).strip())
-    if "connection reset" in text:
+    if any(
+        isinstance(item, ConnectionResetError)
+        and not isinstance(item, RemoteDisconnected)
+        for item in causes
+    ):
         return RequestErrorCategory.CONNECTION_RESET
     if any(
-        token in text
-        for token in (
-            "remote end closed",
-            "connection aborted",
-            "connection broken",
-            "eof",
+        isinstance(
+            item,
+            IncompleteRead
+            | RemoteDisconnected
+            | urllib3.exceptions.IncompleteRead
+            | EOFError,
         )
+        for item in causes
     ):
         return RequestErrorCategory.CONNECTION_CLOSED
+
+    # urllib3 uses a generic "Connection aborted" wrapper even for malformed
+    # status lines and invalid URLs. A concrete HTTP parsing error takes precedence.
+    if any(
+        isinstance(item, HTTPException | urllib3.exceptions.LocationValueError)
+        for item in causes
+    ):
+        return RequestErrorCategory.UNKNOWN
+
+    text = " ".join(str(item).lower() for item in causes if str(item).strip())
+    if "connection reset" in text or "connectionreseterror" in text:
+        return RequestErrorCategory.CONNECTION_RESET
+    for item in causes:
+        if isinstance(item, urllib3.exceptions.ProtocolError) and any(
+            token in str(item).lower()
+            for token in (
+                "ended prematurely",
+                "premature eof",
+                "unexpected eof",
+                "incompleteread",
+                "connection broken",
+                "connection aborted",
+                "remote end closed",
+            )
+        ):
+            return RequestErrorCategory.CONNECTION_CLOSED
     if "temporary failure" in text and "name resolution" in text:
         return RequestErrorCategory.DNS_ERROR
+    if any(isinstance(item, urllib3.exceptions.ProtocolError) for item in causes):
+        return RequestErrorCategory.UNKNOWN
     return RequestErrorCategory.NETWORK_ERROR
 
 
@@ -173,3 +204,16 @@ def build_network_error_detail(exc: Exception) -> str:
         if detail:
             return detail
     return str(exc)
+
+
+__all__ = [
+    "RequestCancelledError",
+    "RequestErrorCategory",
+    "RequestFailure",
+    "build_http_error_message",
+    "build_network_error_detail",
+    "classify_network_error",
+    "is_retryable_network_error",
+    "is_timeout_network_error",
+    "iter_network_error_causes",
+]

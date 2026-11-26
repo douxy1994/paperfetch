@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
 from collections.abc import Callable, Mapping
+from typing import Any
 
 from ...extraction.html.assets import (
     browser_asset_recovery_allowed,
@@ -21,16 +21,19 @@ from .._asset_retry import (
     merge_asset_retry_results,
 )
 from .._atypon_browser_workflow_profiles import publisher_profile
+from .._registry import browser_asset_policy
 from . import html_extraction as _html_extraction
 
 
 def _cached_browser_workflow_assets(*args, **kwargs):
     client = args[0] if args else None
     provider_name = normalize_text(getattr(client, "name", "")).lower()
-    profile = publisher_profile(provider_name)
+    profile = getattr(client, "profile", None)
     kwargs.setdefault(
         "scoped_asset_extractor",
-        profile.scoped_asset_extractor or extract_scoped_html_assets,
+        getattr(profile, "scoped_asset_extractor", None)
+        or publisher_profile(provider_name).scoped_asset_extractor
+        or extract_scoped_html_assets,
     )
     return _html_extraction._cached_browser_workflow_assets(*args, **kwargs)
 
@@ -307,11 +310,8 @@ def _merge_download_attempt_results(
     *,
     provider: str = "",
 ) -> dict[str, list[dict[str, Any]]]:
-    policy = BROWSER_WORKFLOW_ASSET_RETRY_POLICY
-    if provider == "ieee":
-        from .._ieee_asset_identity import IEEE_ASSET_RETRY_POLICY
-
-        policy = IEEE_ASSET_RETRY_POLICY
+    capabilities = browser_asset_policy(provider)
+    policy = capabilities.retry_policy or BROWSER_WORKFLOW_ASSET_RETRY_POLICY
     merged_downloads = merge_asset_retry_results(
         list(initial.get("assets") or []),
         list(retry.get("assets") or []),
@@ -332,7 +332,7 @@ def _merge_download_attempt_results(
     unresolved_failures = []
     for failure in failure_candidates:
         failure_tokens = _download_failure_match_tokens(failure)
-        if provider == "ieee":
+        if capabilities.exact_retry_identity:
             if any(
                 policy.key_fn(asset) == policy.key_fn(failure)
                 for asset in merged_downloads

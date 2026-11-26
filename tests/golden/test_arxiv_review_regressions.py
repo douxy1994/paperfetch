@@ -8,16 +8,16 @@ from collections import Counter
 from pathlib import PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
 import pytest
+from bs4 import BeautifulSoup
 
 from paper_fetch.models.markdown import iter_markdown_images
 from paper_fetch.providers._arxiv_assets import _arxiv_source_downloaded_asset
 from tests.support.arxiv_graphic_replay import (
-    graphic_source,
-    graphic_payload,
-    graphic_article,
     graphic_acceptance,
+    graphic_article,
+    graphic_payload,
+    graphic_source,
 )
 
 REVIEW_IDS = (
@@ -129,6 +129,10 @@ def test_ddpm_algorithms_keep_their_source_sections_and_order():
         < markdown.index("When applied to")
     )
     assert extracted.diagnostics["extraction"]["semantic_block_appended_count"] == 0
+    from markdown_it import MarkdownIt
+
+    rendered = BeautifulSoup(MarkdownIt().render(markdown), "lxml")
+    assert not any("$" in code.get_text() for code in rendered.select("pre code"))
 
 
 @pytest.mark.parametrize(

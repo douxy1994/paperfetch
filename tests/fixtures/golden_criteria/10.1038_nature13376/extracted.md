@@ -3,19 +3,19 @@ title: "Contribution of semi-arid ecosystems to interannual variability of the g
 authors: "Benjamin Poulter, David Frank, Philippe Ciais, Ranga B. Myneni, Niels Andela, Jian Bi, Gregoire Broquet, Josep G. Canadell, Frederic Chevallier, Yi Y. Liu, Steven W. Running, Stephen Sitch, Guido R. van der Werf"
 journal: "Nature"
 doi: "10.1038/nature13376"
-published: "2014/05"
+publication_dates: [{"kind": "unspecified", "value": "2014/05", "source": "citation_publication_date"}, {"kind": "online", "value": "2014/05/21", "source": "citation_online_date"}, {"kind": "unspecified", "value": "2014-05-21", "source": "dc.date"}, {"kind": "unspecified", "value": "2014-05-21", "source": "prism.publicationdate"}]
 source: "springer_html"
 has_fulltext: true
 content_kind: "fulltext"
 has_abstract: true
-token_estimate: 7827
+token_estimate: 7849
 ---
 
 # Contribution of semi-arid ecosystems to interannual variability of the global carbon cycle
 
 ## Abstract
 
-The land and ocean act as a sink for fossil-fuel emissions, thereby slowing the rise of atmospheric carbon dioxide concentrations<sup>[1](/articles/nature13376#ref-CR1)</sup>. Although the uptake of carbon by oceanic and terrestrial processes has kept pace with accelerating carbon dioxide emissions until now, atmospheric carbon dioxide concentrations exhibit a large variability on interannual timescales<sup>[2](/articles/nature13376#ref-CR2)</sup>, considered to be driven primarily by terrestrial ecosystem processes dominated by tropical rainforests<sup>[3](/articles/nature13376#ref-CR3)</sup>. We use a terrestrial biogeochemical model, atmospheric carbon dioxide inversion and global carbon budget accounting methods to investigate the evolution of the terrestrial carbon sink over the past 30 years, with a focus on the underlying mechanisms responsible for the exceptionally large land carbon sink reported in 2011 (ref. [2](/articles/nature13376#ref-CR2)). Here we show that our three terrestrial carbon sink estimates are in good agreement and support the finding of a 2011 record land carbon sink. Surprisingly, we find that the global carbon sink anomaly was driven by growth of semi-arid vegetation in the Southern Hemisphere, with almost 60 per cent of carbon uptake attributed to Australian ecosystems, where prevalent La Niña conditions caused up to six consecutive seasons of increased precipitation. In addition, since 1981, a six per cent expansion of vegetation cover over Australia was associated with a fourfold increase in the sensitivity of continental net carbon uptake to precipitation. Our findings suggest that the higher turnover rates of carbon pools in semi-arid biomes are an increasingly important driver of global carbon cycle inter-annual variability and that tropical rainforests may become less relevant drivers in the future. More research is needed to identify to what extent the carbon stocks accumulated during wet years are vulnerable to rapid decomposition or loss through fire in subsequent years.
+The land and ocean act as a sink for fossil-fuel emissions, thereby slowing the rise of atmospheric carbon dioxide concentrations<sup>[1](https://www.nature.com/articles/nature13376#ref-CR1)</sup>. Although the uptake of carbon by oceanic and terrestrial processes has kept pace with accelerating carbon dioxide emissions until now, atmospheric carbon dioxide concentrations exhibit a large variability on interannual timescales<sup>[2](https://www.nature.com/articles/nature13376#ref-CR2)</sup>, considered to be driven primarily by terrestrial ecosystem processes dominated by tropical rainforests<sup>[3](https://www.nature.com/articles/nature13376#ref-CR3)</sup>. We use a terrestrial biogeochemical model, atmospheric carbon dioxide inversion and global carbon budget accounting methods to investigate the evolution of the terrestrial carbon sink over the past 30 years, with a focus on the underlying mechanisms responsible for the exceptionally large land carbon sink reported in 2011 (ref. [2](https://www.nature.com/articles/nature13376#ref-CR2)). Here we show that our three terrestrial carbon sink estimates are in good agreement and support the finding of a 2011 record land carbon sink. Surprisingly, we find that the global carbon sink anomaly was driven by growth of semi-arid vegetation in the Southern Hemisphere, with almost 60 per cent of carbon uptake attributed to Australian ecosystems, where prevalent La Niña conditions caused up to six consecutive seasons of increased precipitation. In addition, since 1981, a six per cent expansion of vegetation cover over Australia was associated with a fourfold increase in the sensitivity of continental net carbon uptake to precipitation. Our findings suggest that the higher turnover rates of carbon pools in semi-arid biomes are an increasingly important driver of global carbon cycle inter-annual variability and that tropical rainforests may become less relevant drivers in the future. More research is needed to identify to what extent the carbon stocks accumulated during wet years are vulnerable to rapid decomposition or loss through fire in subsequent years.
 
 ## Main
 
@@ -83,53 +83,53 @@ Precipitation data from satellite (TRMM 3B43v7), reanalysis (NCEP-DOE Reanalysis
 
 **[Extended Data Figure 1](https://www.nature.com/articles/nature13376/figures/5)**
 
-![Figure 1](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig5_ESM.jpg)
+![Extended Data Figure 1](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig5_ESM.jpg)
 
 The thirteen regions used throughout the analysis, 11 from TRANSCOM, and two additional regions for the African continent that are semi-arid (see Methods Summary).
 
 **[Extended Data Figure 2 Seasonal AVHRR FPAR anomalies (*z* score) for the year 2011.](https://www.nature.com/articles/nature13376/figures/6)**
 
-![Figure 2](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig6_ESM.jpg)
+![Extended Data Figure 2](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig6_ESM.jpg)
 
 The *z* score is calculated relative to the long-term seasonal mean and standard deviation of FPAR (1982–2011); see legend to [Fig. 1c](https://www.nature.com/articles/nature13376#Fig1). The seasons DJF, MAM, JJA and SON are defined by the first letter of each month.
 
 **[Extended Data Figure 3 Forcing contribution to NEE and the MEI and PDO indices.](https://www.nature.com/articles/nature13376/figures/7)**
 
-![Figure 3](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig7_ESM.jpg)
+![Extended Data Figure 3](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig7_ESM.jpg)
 
 The full climate attribution of the global land sink simulation by the LPJ DGVM is shown in the bar graph. PDO, Pacific Decadal Oscillation.
 
 **[Extended Data Figure 4 *r* and FPAR correlations between climate modes for NEE at given seasons.](https://www.nature.com/articles/nature13376/figures/8)**
 
-![Figure 4](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig8_ESM.jpg)
+![Extended Data Figure 4](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig8_ESM.jpg)
 
 Shown is *r* (on the colour scales) between climate modes and MAM (**a**), and JJA (**b**) NEE simulated by LPJ for each of the TransCom regions. FPAR correlations between climate modes are shown for MAM (**c**) and JJA (**d**). The correlations were made for 1982–2011. Blank boxes indicate correlation between −0.1 and 0.1.
 
 **[Extended Data Figure 5 Global climate anomalies for air temperature and precipitation.](https://www.nature.com/articles/nature13376/figures/9)**
 
-![Figure 5](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig9_ESM.jpg)
+![Extended Data Figure 5](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig9_ESM.jpg)
 
 **a**, Global temperature and precipitation anomalies from CRU TS3.21 data. The anomalies are with respect to 1979–2012 seasonal means. **b**, Seasonal precipitation anomalies (*z* score) for year 2010. **c**, Seasonal precipitation anomalies (*z* score) for year 2011. The *z* score for **b** and **c** is calculated relative to the long-term seasonal mean and standard deviation of precipitation (1979–2011).
 
 **[Extended Data Figure 6 Spatial pattern of the contribution of precipitation to NEE exchange in 2011.](https://www.nature.com/articles/nature13376/figures/10)**
 
-![Figure 6](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig10_ESM.jpg)
+![Extended Data Figure 6](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fnature13376/MediaObjects/41586_2014_BFnature13376_Fig10_ESM.jpg)
 
 This is calculated as the difference between NPP (**a**) and *R*<sub>h</sub> (**b**) with the all-climate forcing varied and NEE simulated with the precipitation climatology. This is the same as in [Fig. 2c](https://www.nature.com/articles/nature13376#Fig2) but for component fluxes of NEE.
 
-![Table 1](acquisition/template-gaps-2026-09-16/table1-image-response.bin)
+![Extended Data Table 1](acquisition/template-gaps-2026-09-16/table1-image-response.bin)
 
 **Extended Data Table 1.** Global summary of annual NEE
 
-![Table 2](acquisition/template-gaps-2026-09-16/table2-image-response.bin)
+![Extended Data Table 2](acquisition/template-gaps-2026-09-16/table2-image-response.bin)
 
 **Extended Data Table 2.** Annual LPJ-derived NEE
 
-![Table 3](acquisition/template-gaps-2026-09-16/table3-image-response.bin)
+![Extended Data Table 3](acquisition/template-gaps-2026-09-16/table3-image-response.bin)
 
 **Extended Data Table 3.** Total carbon emissions from wildfire for each TransCom region
 
-![Table 4](acquisition/template-gaps-2026-09-16/table4-image-response.bin)
+![Extended Data Table 4](acquisition/template-gaps-2026-09-16/table4-image-response.bin)
 
 **Extended Data Table 4.** CMIP5 Earth system models from PCMDI node 9 that were accessed and where the RCP8.5 scenario (2005–2099) was merged with the historical simulation (1860–2005)
 

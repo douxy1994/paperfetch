@@ -2,33 +2,28 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
 
-from paper_fetch.extraction.html.parsing import choose_parser
-from paper_fetch.extraction.html.semantics import collect_html_section_hints
 from paper_fetch.extraction.html._metadata import (
     merge_html_metadata,
     parse_html_metadata,
 )
 from paper_fetch.extraction.html.assets import merge_extracted_and_downloaded_assets
+from paper_fetch.extraction.html.parsing import choose_parser
+from paper_fetch.extraction.html.semantics import collect_html_section_hints
 from paper_fetch.http import HttpTransport
 from paper_fetch.models import article_from_markdown
-from paper_fetch.publisher_identity import normalize_doi, validate_extracted_identity
 from paper_fetch.providers import (
     _acs_html,
     _aip_html,
-    _tandf_html,
-    _pnas_html,
-    _science_html,
     _ams_authors,
     _ams_references,
     _annualreviews_html,
-    _atypon_browser_workflow_profiles as atypon_browser_workflow_profiles,
     _arxiv_html,
     _ieee_html,
     _ieee_metadata,
@@ -36,37 +31,82 @@ from paper_fetch.providers import (
     _mdpi_authors,
     _mdpi_dom,
     _oxfordacademic_html,
+    _pnas_html,
     _royalsocietypublishing_html,
+    _science_html,
+    _springer_dom,
+    _springer_markdown,
+    _tandf_html,
     _wiley_html,
-    copernicus as copernicus_provider,
-    elsevier as elsevier_provider,
-    frontiers as frontiers_provider,
-    arxiv as arxiv_provider,
+)
+from paper_fetch.providers import (
+    _atypon_browser_workflow_profiles as atypon_browser_workflow_profiles,
+)
+from paper_fetch.providers import (
     acs as acs_provider,
+)
+from paper_fetch.providers import (
     aip as aip_provider,
-    tandf as tandf_provider,
-    pnas as pnas_provider,
-    science as science_provider,
+)
+from paper_fetch.providers import (
     ams as ams_provider,
+)
+from paper_fetch.providers import (
     annualreviews as annualreviews_provider,
+)
+from paper_fetch.providers import (
+    arxiv as arxiv_provider,
+)
+from paper_fetch.providers import (
+    copernicus as copernicus_provider,
+)
+from paper_fetch.providers import (
+    elsevier as elsevier_provider,
+)
+from paper_fetch.providers import (
+    frontiers as frontiers_provider,
+)
+from paper_fetch.providers import (
     iop as iop_provider,
+)
+from paper_fetch.providers import (
     mdpi as mdpi_provider,
+)
+from paper_fetch.providers import (
     plos as plos_provider,
+)
+from paper_fetch.providers import (
+    pnas as pnas_provider,
+)
+from paper_fetch.providers import (
     royalsocietypublishing as royalsocietypublishing_provider,
+)
+from paper_fetch.providers import (
+    rsc as rsc_provider,
+)
+from paper_fetch.providers import (
+    science as science_provider,
+)
+from paper_fetch.providers import (
     springer as springer_provider,
-    _springer_html as springer_html,
+)
+from paper_fetch.providers import (
+    tandf as tandf_provider,
+)
+from paper_fetch.providers import (
     wiley as wiley_provider,
 )
 from paper_fetch.providers._article_markdown_jats import parse_jats_xml
+from paper_fetch.providers._pdf_common import pdf_fetch_result_from_bytes
+from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
 from paper_fetch.providers.browser_workflow.asset_download import (
     plan_browser_asset_download,
 )
 from paper_fetch.providers.ieee import IeeeClient
+from paper_fetch.publisher_identity import normalize_doi, validate_extracted_identity
 from paper_fetch.quality.html_availability import assess_html_fulltext_availability
-from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
-from paper_fetch.providers._pdf_common import pdf_fetch_result_from_bytes
 from paper_fetch.runtime import RuntimeContext
-from paper_fetch.tracing import trace_from_markers
+from paper_fetch.tracing import trace_event
 from paper_fetch.utils import normalize_text
 from tests.golden_corpus_adapters import (
     GoldenCorpusAdapter,
@@ -102,6 +142,9 @@ class GoldenCorpusFixture:
 
     @property
     def source_url(self) -> str:
+        binding = self.sample.get("baseline_input")
+        if binding and not self.sample.get("captured_source_path"):
+            return str(binding["source_url"])
         return str(
             self.sample.get("source_url") or self.sample.get("landing_url") or ""
         )
@@ -114,6 +157,9 @@ class GoldenCorpusFixture:
 
     @property
     def route_kind(self) -> str:
+        binding = self.sample.get("baseline_input")
+        if binding and not self.sample.get("captured_source_path"):
+            return str(binding["route_kind"])
         return str(self.sample.get("route_kind") or "")
 
     @property
@@ -122,6 +168,10 @@ class GoldenCorpusFixture:
 
     @property
     def raw_path(self) -> Path:
+        if binding := self.sample.get("baseline_input"):
+            from tests.paths import REPO_ROOT
+
+            return REPO_ROOT / binding["path"]
         pdf_path = golden_criteria_asset(self.doi, "original.pdf")
         if self.route_kind == "pdf_fallback" and pdf_path.exists():
             return pdf_path
@@ -264,12 +314,10 @@ def _build_pdf_article(fixture: GoldenCorpusFixture, client_type):
             merged_metadata=metadata,
             diagnostics={"pdf_fallback": converted.diagnostics},
         ),
-        trace=trace_from_markers(
-            [
-                f"fulltext:{fixture.provider}_html_fail",
-                f"fulltext:{fixture.provider}_pdf_fallback_ok",
-            ]
-        ),
+        trace=[
+            trace_event("fulltext", f"{fixture.provider}_html", "fail"),
+            trace_event("fulltext", f"{fixture.provider}_pdf_fallback", "ok"),
+        ],
         warnings=[
             f"Full text was extracted from {fixture.provider} PDF fallback after the HTML route was not usable."
         ],
@@ -293,7 +341,7 @@ def _build_elsevier_article(fixture: GoldenCorpusFixture):
             body=body,
             merged_metadata=metadata,
         ),
-        trace=trace_from_markers(["fulltext:elsevier_xml_ok"]),
+        trace=[trace_event("fulltext", "elsevier_xml", "ok")],
     )
     client = elsevier_provider.ElsevierClient(HttpTransport(), {})
     return client.to_article_model(metadata, raw_payload)
@@ -302,11 +350,11 @@ def _build_elsevier_article(fixture: GoldenCorpusFixture):
 def _build_springer_inline_article(fixture: GoldenCorpusFixture):
     metadata = _base_metadata(fixture)
     html_text = fixture.raw_path.read_text(encoding="utf-8", errors="ignore")
-    html_metadata = springer_html.parse_html_metadata(html_text, fixture.source_url)
+    html_metadata = _springer_dom.parse_html_metadata(html_text, fixture.source_url)
     merged_metadata = _merge_replay_source_metadata(metadata, dict(html_metadata))
     if not merged_metadata.get("doi"):
         merged_metadata["doi"] = fixture.doi
-    extraction_payload = springer_html.extract_html_payload(
+    extraction_payload = _springer_markdown.extract_html_payload(
         html_text,
         title=str(merged_metadata.get("title") or fixture.title),
         source_url=fixture.source_url,
@@ -346,7 +394,7 @@ def _build_springer_inline_article(fixture: GoldenCorpusFixture):
                 },
             },
         ),
-        trace=trace_from_markers(["fulltext:springer_html_ok"]),
+        trace=[trace_event("fulltext", "springer_html", "ok")],
     )
     client = springer_provider.SpringerClient(HttpTransport(), {})
     return client.to_article_model(merged_metadata, raw_payload)
@@ -360,10 +408,14 @@ def _build_springer_article(fixture: GoldenCorpusFixture):
     from tests.support.springer_table_pages import captured_table_pages
 
     captured = captured_table_pages(fixture)
-    if not list(fixture.raw_path.parent.glob("table*.html")) and not captured:
+    if (
+        not list(golden_criteria_dir_for_doi(fixture.doi).glob("table*.html"))
+        and not captured
+    ):
         return _build_springer_inline_article(fixture)
-    from urllib.parse import urljoin
     import re
+    from urllib.parse import urljoin
+
     from tests.support._paper_fetch_support import FixtureHtmlTransport
 
     metadata = _base_metadata(fixture)
@@ -381,7 +433,7 @@ def _build_springer_article(fixture: GoldenCorpusFixture):
         target = urljoin(fixture.source_url, str(anchor["href"]))
         match = re.search(r"/tables/(\d+)(?:$|[?#])", target)
         if match:
-            capture = fixture.raw_path.parent / f"table{match[1]}.html"
+            capture = golden_criteria_dir_for_doi(fixture.doi) / f"table{match[1]}.html"
             if capture.exists():
                 responses[target] = {
                     "body": capture.read_bytes(),
@@ -399,6 +451,7 @@ def _build_springer_article(fixture: GoldenCorpusFixture):
 def replay_springer_pdf_fallback(fixture):
     """Replay the captured landing page and the exact official PDF download boundary."""
     from unittest.mock import patch
+
     from tests.support._paper_fetch_support import FixtureHtmlTransport
 
     landing = golden_criteria_asset(fixture.doi, "landing.html")
@@ -421,7 +474,7 @@ def replay_springer_pdf_fallback(fixture):
             source_url=fixture.source_url,
             final_url=fixture.source_url,
             pdf_bytes=fixture.raw_path.read_bytes(),
-            expected_identity=kwargs["expected_identity"],
+            expected_identity=kwargs["request"].expected_identity,
         )
 
     client = springer_provider.SpringerClient(transport, {})
@@ -450,6 +503,7 @@ def _build_browser_workflow_article(fixture: GoldenCorpusFixture):
         "mdpi": mdpi_provider.MdpiClient,
         "science": science_provider.ScienceClient,
         "pnas": pnas_provider.PnasClient,
+        "rsc": rsc_provider.RscClient,
         "wiley": wiley_provider.WileyClient,
     }
     client = client_map[fixture.provider](HttpTransport(), {})
@@ -489,12 +543,10 @@ def _build_browser_workflow_article(fixture: GoldenCorpusFixture):
                 },
                 reason=f"Loaded {fixture.provider} PDF fallback golden fixture.",
             ),
-            trace=trace_from_markers(
-                [
-                    f"fulltext:{fixture.provider}_html_fail",
-                    f"fulltext:{fixture.provider}_pdf_fallback_ok",
-                ]
-            ),
+            trace=[
+                trace_event("fulltext", f"{fixture.provider}_html", "fail"),
+                trace_event("fulltext", f"{fixture.provider}_pdf_fallback", "ok"),
+            ],
             warnings=[
                 f"Full text was extracted from {fixture.provider} PDF fallback after the HTML path was not usable.",
             ],
@@ -525,17 +577,22 @@ def _build_browser_workflow_article(fixture: GoldenCorpusFixture):
     downloaded_assets = _captured_body_assets(fixture, extracted_assets)
     if fixture.provider == "tandf":
         downloaded_assets = [asset for asset in downloaded_assets if asset.get("path")]
-    if fixture.provider == "aip":
-        downloaded_assets = _downloaded_aip_body_assets(
-            fixture,
-            client,
-            html_text,
-            fixture.source_url,
-        )
+    if fixture.provider in {"acs", "aip"}:
+        with RuntimeContext(env={}) as context:
+            plan = plan_browser_asset_download(
+                article_id=fixture.doi,
+                output_dir=fixture.raw_path.parent,
+                html_text=html_text,
+                source_url=fixture.source_url,
+                profile={"client": client, "context": context, "asset_profile": "body"},
+                deps=client.deps,
+            )
+        downloaded_assets = _captured_body_assets(fixture, plan.body_assets)
     raw_payload = RawFulltextPayload(
         provider=fixture.provider,
         content=ProviderContent(
             route_kind="html",
+            route_name="browser_html" if fixture.provider == "rsc" else None,
             source_url=fixture.source_url,
             content_type="text/html",
             body=html_text.encode("utf-8"),
@@ -547,69 +604,11 @@ def _build_browser_workflow_article(fixture: GoldenCorpusFixture):
             merged_metadata=metadata,
             extracted_assets=list(extraction.get("extracted_assets") or []),
         ),
-        trace=trace_from_markers([f"fulltext:{fixture.provider}_html_ok"]),
+        trace=[trace_event("fulltext", f"{fixture.provider}_html", "ok")],
     )
     return client.to_article_model(
         metadata, raw_payload, downloaded_assets=downloaded_assets
     )
-
-
-def _downloaded_aip_body_assets(
-    fixture: GoldenCorpusFixture,
-    client: Any,
-    html_text: str,
-    source_url: str,
-) -> list[dict[str, Any]]:
-    downloaded: list[dict[str, Any]] = []
-    assets_dir = golden_criteria_asset(fixture.doi, "body_assets")
-    if not assets_dir.is_dir():
-        return downloaded
-    local_asset_paths = sorted(assets_dir.glob("m_*.jpeg"))
-    if not local_asset_paths:
-        return downloaded
-    plan = plan_browser_asset_download(
-        article_id=fixture.doi,
-        output_dir=assets_dir,
-        html_text=html_text,
-        source_url=source_url,
-        profile={
-            "client": client,
-            "context": RuntimeContext(env={}),
-            "asset_profile": "body",
-        },
-        deps=client.deps,
-    )
-    figure_index = 0
-    for item in plan.body_assets:
-        if str(item.get("kind") or "").lower() != "figure":
-            continue
-        if str(item.get("section") or "body").lower() not in {"", "body"}:
-            continue
-        asset_url = str(
-            item.get("full_size_url")
-            or item.get("url")
-            or item.get("preview_url")
-            or ""
-        )
-        if not asset_url:
-            continue
-        figure_index += 1
-        if figure_index > len(local_asset_paths):
-            break
-        asset_path = local_asset_paths[figure_index - 1]
-        downloaded_asset = dict(item)
-        downloaded_asset.update(
-            {
-                "path": golden_criteria_repo_path(asset_path),
-                "download_url": asset_url,
-                "source_url": asset_url,
-                "content_type": "image/jpeg",
-                "download_tier": "full_size",
-                "downloaded_bytes": asset_path.stat().st_size,
-            }
-        )
-        downloaded.append(downloaded_asset)
-    return downloaded
 
 
 def _captured_body_assets(
@@ -618,11 +617,16 @@ def _captured_body_assets(
 ) -> list[dict[str, Any]]:
     """Keep source links and attach only captured original image responses."""
     import hashlib
+
     from tests.support.acquired_publisher_inputs import capture_url_identity
 
     fixture_dir = (
         golden_criteria_dir_for_doi(fixture.doi)
         if fixture.sample.get("baseline_completion")
+        or (
+            fixture.sample.get("baseline_input")
+            and not fixture.sample.get("captured_source_path")
+        )
         else fixture.raw_path.parent
     )
     provenance_path = fixture_dir / "acquisition/provenance.json"
@@ -634,7 +638,12 @@ def _captured_body_assets(
 
     responses = {}
     records = json.loads(provenance_path.read_text()).get("records", [])
-    by_file = {record["body_file"]: record for record in records}
+    by_file = {
+        name: record
+        for record in records
+        for name in (record["body_file"], record.get("original_body_file"))
+        if name
+    }
     # Some historical bytes have no HTTP envelope. The manifest separately
     # records their validated same-paper URL binding; retain that evidence.
     for target in (fixture.sample.get("asset_collection") or {}).get("targets", []):
@@ -679,13 +688,29 @@ def _captured_body_assets(
         for url in (record.get("requested_url"), record.get("final_url")):
             if url:
                 responses[identity(url)] = (path, record, media_type)
+    viewer_urls = {asset.get("figure_page_url") for asset in extracted_assets}
+    originals = {}
+    if fixture.provider in {"oxfordacademic", "royalsocietypublishing"}:
+        from paper_fetch.extraction.html.assets.figures import (
+            extract_full_size_figure_image_url,
+        )
+
+        for record in records:
+            url = record.get("final_url")
+            if not url or url not in viewer_urls:
+                continue
+            path = fixture_dir / record["body_file"]
+            if path.suffix == ".html" and path.is_file():
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == record["sha256"]
+                candidate = extract_full_size_figure_image_url(path.read_text(), url)
+                if candidate and identity(candidate) in responses:
+                    originals[url] = candidate
     downloaded = []
     for item in extracted_assets:
+        if original := originals.get(item.get("figure_page_url")):
+            item = {**item, "full_size_url": original}
+
         if item.get("kind") not in {"figure", "table", "formula"}:
-            continue
-        if fixture.provider == "annualreviews" and item.get("kind") == "formula":
-            # Formula filenames carry distinct source occurrence identities,
-            # even when historical acquisition deduplicated identical bytes.
             continue
         for key in ("full_size_url", "url", "preview_url"):
             url = item.get(key)
@@ -767,7 +792,7 @@ def _build_ieee_article(fixture: GoldenCorpusFixture):
             reason="Loaded IEEE real HTML fixture.",
             extracted_assets=extraction.extracted_assets,
         ),
-        trace=trace_from_markers(["fulltext:ieee_html_ok"]),
+        trace=[trace_event("fulltext", "ieee_html", "ok")],
     )
     client = IeeeClient(HttpTransport(), {})
     return client.to_article_model(
@@ -796,12 +821,10 @@ def _build_oxfordacademic_article(fixture: GoldenCorpusFixture):
             metadata=base_metadata,
             doi=fixture.doi,
             markdown_text=pdf_result.markdown_text,
-            trace=trace_from_markers(
-                [
-                    "fulltext:oxfordacademic_html_fail",
-                    "fulltext:oxfordacademic_pdf_fallback_ok",
-                ]
-            ),
+            trace=[
+                trace_event("fulltext", "oxfordacademic_html", "fail"),
+                trace_event("fulltext", "oxfordacademic_pdf_fallback", "ok"),
+            ],
             warnings=[
                 "Full text was extracted from Oxford Academic PDF fallback after the HTML route was not usable.",
             ],
@@ -827,7 +850,7 @@ def _build_oxfordacademic_article(fixture: GoldenCorpusFixture):
         abstract_sections=[],
         section_hints=extraction.section_hints,
         assets=_captured_body_assets(fixture, extraction.extracted_assets),
-        trace=trace_from_markers(["fulltext:oxfordacademic_html_ok"]),
+        trace=[trace_event("fulltext", "oxfordacademic_html", "ok")],
         warnings=_oxfordacademic_html.source_mathml_warnings(
             extraction.source_mathml_error_count
         ),
@@ -872,9 +895,10 @@ def _build_copernicus_article(fixture: GoldenCorpusFixture):
                 },
                 reason="Loaded Copernicus PDF fallback golden fixture.",
             ),
-            trace=trace_from_markers(
-                ["fulltext:copernicus_xml_fail", "fulltext:copernicus_pdf_fallback_ok"]
-            ),
+            trace=[
+                trace_event("fulltext", "copernicus_xml", "fail"),
+                trace_event("fulltext", "copernicus_pdf_fallback", "ok"),
+            ],
             warnings=[
                 "Full text was extracted from Copernicus PDF fallback after the XML route was not usable.",
             ],
@@ -906,7 +930,7 @@ def _build_copernicus_article(fixture: GoldenCorpusFixture):
             },
             extracted_assets=extraction.assets,
         ),
-        trace=trace_from_markers(["fulltext:copernicus_xml_ok"]),
+        trace=[trace_event("fulltext", "copernicus_xml", "ok")],
     )
     client = copernicus_provider.CopernicusClient(HttpTransport(), {})
     return client.to_article_model(metadata, raw_payload)
@@ -944,12 +968,10 @@ def _build_royalsocietypublishing_article(fixture: GoldenCorpusFixture):
                 },
                 reason="Loaded Royal Society Publishing PDF fallback golden fixture.",
             ),
-            trace=trace_from_markers(
-                [
-                    "fulltext:royalsocietypublishing_html_fail",
-                    "fulltext:royalsocietypublishing_pdf_fallback_ok",
-                ]
-            ),
+            trace=[
+                trace_event("fulltext", "royalsocietypublishing_html", "fail"),
+                trace_event("fulltext", "royalsocietypublishing_pdf_fallback", "ok"),
+            ],
             warnings=[
                 "Full text was extracted from Royal Society Publishing PDF fallback after the HTML route was not usable.",
             ],
@@ -985,7 +1007,7 @@ def _build_royalsocietypublishing_article(fixture: GoldenCorpusFixture):
             reason="Loaded Royal Society Publishing real HTML fixture.",
             extracted_assets=extraction.extracted_assets,
         ),
-        trace=trace_from_markers(["fulltext:royalsocietypublishing_html_ok"]),
+        trace=[trace_event("fulltext", "royalsocietypublishing_html", "ok")],
     )
     return client.to_article_model(
         extraction.metadata,
@@ -1009,9 +1031,10 @@ def _build_plos_article(fixture: GoldenCorpusFixture):
             metadata=metadata,
             doi=fixture.doi,
             markdown_text=pdf_result.markdown_text,
-            trace=trace_from_markers(
-                ["fulltext:plos_xml_fail", "fulltext:plos_pdf_fallback_ok"]
-            ),
+            trace=[
+                trace_event("fulltext", "plos_xml", "fail"),
+                trace_event("fulltext", "plos_pdf_fallback", "ok"),
+            ],
             warnings=[
                 "Full text was extracted from PLOS PDF fallback after the XML route was not used.",
             ],
@@ -1040,7 +1063,7 @@ def _build_plos_article(fixture: GoldenCorpusFixture):
         markdown_text=extraction.markdown_text,
         abstract_sections=extraction.abstract_sections,
         assets=assets,
-        trace=trace_from_markers(["fulltext:plos_xml_ok"]),
+        trace=[trace_event("fulltext", "plos_xml", "ok")],
         semantic_losses=extraction.semantic_losses,
     )
 
@@ -1060,12 +1083,10 @@ def _build_frontiers_article(fixture: GoldenCorpusFixture):
             metadata=metadata,
             doi=fixture.doi,
             markdown_text=pdf_result.markdown_text,
-            trace=trace_from_markers(
-                [
-                    "fulltext:frontiers_xml_fail",
-                    "fulltext:frontiers_pdf_fallback_ok",
-                ]
-            ),
+            trace=[
+                trace_event("fulltext", "frontiers_xml", "fail"),
+                trace_event("fulltext", "frontiers_pdf_fallback", "ok"),
+            ],
             warnings=[
                 "Full text was extracted from Frontiers PDF fallback after the XML route was not used.",
             ],
@@ -1103,6 +1124,17 @@ def _build_frontiers_article(fixture: GoldenCorpusFixture):
             )
         )
         replacements.update(promoted)
+    from tests.support._paper_fetch_support import FixtureHtmlTransport
+    from tests.support.acquired_publisher_inputs import _record, _response
+
+    transport = FixtureHtmlTransport({})
+    api_capture = fixture.raw_path.parent / "acquisition/supplemental-data.json"
+    if api_capture.exists():
+        record, data = _record(fixture.doi, "acquisition/supplemental-data.json")
+        transport.responses[record["requested_url"]] = _response(record, data)
+        normalized_assets = frontiers_provider.FrontiersClient(
+            transport, {}
+        )._resolve_supplementary_urls(normalized_assets, fixture.doi)
     raw_payload = RawFulltextPayload(
         provider="frontiers",
         content=ProviderContent(
@@ -1124,7 +1156,7 @@ def _build_frontiers_article(fixture: GoldenCorpusFixture):
             },
             extracted_assets=normalized_assets,
         ),
-        trace=trace_from_markers(["fulltext:frontiers_xml_ok"]),
+        trace=[trace_event("fulltext", "frontiers_xml", "ok")],
     )
     return frontiers_provider.FrontiersClient(HttpTransport(), {}).to_article_model(
         article_metadata,
@@ -1218,12 +1250,10 @@ def _build_arxiv_article(fixture: GoldenCorpusFixture):
                 },
                 reason="Loaded arXiv PDF fallback golden fixture.",
             ),
-            trace=trace_from_markers(
-                [
-                    "fulltext:arxiv_html_fail",
-                    "fulltext:arxiv_pdf_fallback_ok",
-                ]
-            ),
+            trace=[
+                trace_event("fulltext", "arxiv_html", "fail"),
+                trace_event("fulltext", "arxiv_pdf_fallback", "ok"),
+            ],
             warnings=[
                 "Full text was extracted from arXiv PDF fallback after the HTML route was not usable.",
             ],
@@ -1253,7 +1283,7 @@ def _build_arxiv_article(fixture: GoldenCorpusFixture):
             reason="Loaded arXiv official HTML golden fixture.",
             extracted_assets=extraction.extracted_assets,
         ),
-        trace=trace_from_markers(["fulltext:arxiv_html_ok"]),
+        trace=[trace_event("fulltext", "arxiv_html", "ok")],
         warnings=extraction.warnings,
     )
     return client.to_article_model(
@@ -1302,8 +1332,8 @@ def _lightweight_elsevier_summary(fixture: GoldenCorpusFixture) -> dict[str, Any
 
 def _lightweight_springer_summary(fixture: GoldenCorpusFixture) -> dict[str, Any]:
     html_text = fixture.raw_path.read_text(encoding="utf-8", errors="ignore")
-    metadata = springer_html.parse_html_metadata(html_text, fixture.source_url)
-    extraction_payload = springer_html.extract_html_payload(
+    metadata = _springer_dom.parse_html_metadata(html_text, fixture.source_url)
+    extraction_payload = _springer_markdown.extract_html_payload(
         html_text,
         fixture.source_url,
         title=str(metadata.get("title") or fixture.title),
@@ -1592,6 +1622,21 @@ def golden_corpus_replay_inventory() -> GoldenCorpusReplayInventory:
 def _register_golden_corpus_adapters() -> None:
     register_golden_corpus_adapter(
         GoldenCorpusAdapter(
+            provider="rsc",
+            build_article=_build_browser_workflow_article,
+            lightweight_summary=lambda fixture: _article_model_positive_summary(
+                _build_browser_workflow_article(fixture), fixture
+            ),
+            primary_contract=ProviderGoldenContract(
+                route_kind="html",
+                content_prefix="text/html",
+                source="rsc_html",
+                primary_marker=trace_event("fulltext", "rsc_html", "ok"),
+            ),
+        )
+    )
+    register_golden_corpus_adapter(
+        GoldenCorpusAdapter(
             provider="acs",
             build_article=_build_browser_workflow_article,
             lightweight_summary=_lightweight_atypon_browser_workflow_summary,
@@ -1599,14 +1644,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="acs",
-                primary_marker="fulltext:acs_html_ok",
+                primary_marker=trace_event("fulltext", "acs_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="acs",
-                    primary_marker="fulltext:acs_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "acs_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1620,14 +1665,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="ams_html",
-                primary_marker="fulltext:ams_html_ok",
+                primary_marker=trace_event("fulltext", "ams_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="ams_pdf",
-                    primary_marker="fulltext:ams_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "ams_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1641,14 +1686,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="aip_html",
-                primary_marker="fulltext:aip_html_ok",
+                primary_marker=trace_event("fulltext", "aip_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="aip_pdf",
-                    primary_marker="fulltext:aip_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "aip_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1662,14 +1707,16 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="annualreviews_html",
-                primary_marker="fulltext:annualreviews_html_ok",
+                primary_marker=trace_event("fulltext", "annualreviews_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="annualreviews_pdf",
-                    primary_marker="fulltext:annualreviews_pdf_fallback_ok",
+                    primary_marker=trace_event(
+                        "fulltext", "annualreviews_pdf_fallback", "ok"
+                    ),
                 ),
             },
         )
@@ -1683,14 +1730,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="tandf_html",
-                primary_marker="fulltext:tandf_html_ok",
+                primary_marker=trace_event("fulltext", "tandf_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="tandf_pdf",
-                    primary_marker="fulltext:tandf_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "tandf_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1704,7 +1751,7 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="official",
                 content_prefix="text/xml",
                 source="elsevier_xml",
-                primary_marker="fulltext:elsevier_xml_ok",
+                primary_marker=trace_event("fulltext", "elsevier_xml", "ok"),
             ),
         )
     )
@@ -1717,14 +1764,16 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="springer_html",
-                primary_marker="fulltext:springer_html_ok",
+                primary_marker=trace_event("fulltext", "springer_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="springer_pdf",
-                    primary_marker="fulltext:springer_pdf_fallback_ok",
+                    primary_marker=trace_event(
+                        "fulltext", "springer_pdf_fallback", "ok"
+                    ),
                 ),
             },
         )
@@ -1738,7 +1787,7 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="science",
-                primary_marker="fulltext:science_html_ok",
+                primary_marker=trace_event("fulltext", "science_html", "ok"),
             ),
         )
     )
@@ -1751,7 +1800,7 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="wiley_browser",
-                primary_marker="fulltext:wiley_html_ok",
+                primary_marker=trace_event("fulltext", "wiley_html", "ok"),
             ),
         )
     )
@@ -1764,14 +1813,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="pnas",
-                primary_marker="fulltext:pnas_html_ok",
+                primary_marker=trace_event("fulltext", "pnas_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="pnas",
-                    primary_marker="fulltext:pnas_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "pnas_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1785,7 +1834,7 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="ieee_html",
-                primary_marker="fulltext:ieee_html_ok",
+                primary_marker=trace_event("fulltext", "ieee_html", "ok"),
             ),
         )
     )
@@ -1798,14 +1847,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="iop_html",
-                primary_marker="fulltext:iop_html_ok",
+                primary_marker=trace_event("fulltext", "iop_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="iop_pdf",
-                    primary_marker="fulltext:iop_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "iop_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1819,14 +1868,16 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="xml",
                 content_prefix="application/xml",
                 source="copernicus_xml",
-                primary_marker="fulltext:copernicus_xml_ok",
+                primary_marker=trace_event("fulltext", "copernicus_xml", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="copernicus_pdf",
-                    primary_marker="fulltext:copernicus_pdf_fallback_ok",
+                    primary_marker=trace_event(
+                        "fulltext", "copernicus_pdf_fallback", "ok"
+                    ),
                 ),
             },
         )
@@ -1840,14 +1891,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="mdpi_html",
-                primary_marker="fulltext:mdpi_html_ok",
+                primary_marker=trace_event("fulltext", "mdpi_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="mdpi_pdf",
-                    primary_marker="fulltext:mdpi_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "mdpi_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1861,14 +1912,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="arxiv_html",
-                primary_marker="fulltext:arxiv_html_ok",
+                primary_marker=trace_event("fulltext", "arxiv_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="arxiv_pdf",
-                    primary_marker="fulltext:arxiv_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "arxiv_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1882,14 +1933,18 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="royalsocietypublishing_html",
-                primary_marker="fulltext:royalsocietypublishing_html_ok",
+                primary_marker=trace_event(
+                    "fulltext", "royalsocietypublishing_html", "ok"
+                ),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="royalsocietypublishing_pdf",
-                    primary_marker="fulltext:royalsocietypublishing_pdf_fallback_ok",
+                    primary_marker=trace_event(
+                        "fulltext", "royalsocietypublishing_pdf_fallback", "ok"
+                    ),
                 ),
             },
         )
@@ -1903,14 +1958,16 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="html",
                 content_prefix="text/html",
                 source="oxfordacademic_html",
-                primary_marker="fulltext:oxfordacademic_html_ok",
+                primary_marker=trace_event("fulltext", "oxfordacademic_html", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="oxfordacademic_pdf",
-                    primary_marker="fulltext:oxfordacademic_pdf_fallback_ok",
+                    primary_marker=trace_event(
+                        "fulltext", "oxfordacademic_pdf_fallback", "ok"
+                    ),
                 ),
             },
         )
@@ -1924,14 +1981,14 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="xml",
                 content_prefix=("application/xml", "text/xml"),
                 source="plos_xml",
-                primary_marker="fulltext:plos_xml_ok",
+                primary_marker=trace_event("fulltext", "plos_xml", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="plos_pdf",
-                    primary_marker="fulltext:plos_pdf_fallback_ok",
+                    primary_marker=trace_event("fulltext", "plos_pdf_fallback", "ok"),
                 ),
             },
         )
@@ -1945,14 +2002,16 @@ def _register_golden_corpus_adapters() -> None:
                 route_kind="xml",
                 content_prefix=("application/xml", "text/xml"),
                 source="frontiers_xml",
-                primary_marker="fulltext:frontiers_xml_ok",
+                primary_marker=trace_event("fulltext", "frontiers_xml", "ok"),
             ),
             fallback_contracts={
                 "pdf_fallback": ProviderGoldenContract(
                     route_kind="pdf_fallback",
                     content_prefix="application/pdf",
                     source="frontiers_pdf",
-                    primary_marker="fulltext:frontiers_pdf_fallback_ok",
+                    primary_marker=trace_event(
+                        "fulltext", "frontiers_pdf_fallback", "ok"
+                    ),
                 ),
             },
         )

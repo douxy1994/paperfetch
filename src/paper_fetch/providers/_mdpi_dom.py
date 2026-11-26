@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
 import re
 import urllib.parse
-from typing import Any
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -22,16 +22,15 @@ from ..extraction.html.shared import append_text_block, short_text, soup_root
 from ..extraction.html.signals import HtmlExtractionFailure
 from ..extraction.html.tables import render_table_markdown
 from ..extraction.markdown_render.formulas import (
-    render_html_formula_container,
     html_formula_latex_from_node,
+    render_html_formula_container,
 )
-from ..markdown.math import protect_markdown_math, restore_markdown_math
 from ..markdown.images import render_markdown_image
+from ..markdown.math import protect_markdown_math, restore_markdown_math
 from ..utils import normalize_text
 from ._article_markdown_math import (
     render_external_mathml_expression,
 )
-
 
 MDPI_NOISE_PROFILE = "mdpi"
 
@@ -325,15 +324,40 @@ def _retained_mdpi_statement(node: Tag) -> bool:
         "acknowledgments",
         "acknowledgements",
         "conflicts of interest",
+        "institutional review board statement",
+        "informed consent statement",
         "supplementary materials",
     }
+
+
+def _mdpi_retained_link_targets(soup: Tag) -> dict[str, str]:
+    targets = {
+        str(node["id"]): str(node["id"])
+        for node in soup.select("#html-references_list li[id]")
+    }
+    for wrapper in soup.select(".html-table-wrap[id]"):
+        target = str(wrapper["id"])
+        targets[target] = target
+        for link in wrapper.select('a[href^="#"]'):
+            popup_id = str(link["href"])[1:]
+            popup = soup.find(id=popup_id)
+            if isinstance(popup, Tag) and "html-table_show" in popup.get("class", []):
+                # Link to the visible owner, not a hidden lightbox body.
+                targets[popup_id] = target
+    return targets
 
 
 def _article_container_html(
     html_text: str,
     metadata: Mapping[str, Any] | None,
+    source_url: str = "",
 ) -> tuple[str, str | None, str | None, int]:
     soup = BeautifulSoup(html_text, choose_parser())
+    from ..extraction.html.object_links import prepare_retained_object_links
+
+    prepare_retained_object_links(
+        soup, source_url, aliases=_mdpi_retained_link_targets(soup)
+    )
     title = _extract_title(soup, metadata)
     source_container = _select_article_container(soup)
     if source_container is None:
@@ -1022,6 +1046,13 @@ def _render_mdpi_table_object_markdown(
     if not isinstance(table, Tag):
         table = wrapper.find("table")
     if isinstance(table, Tag):
+        # Some chemical-property tables put key/value pairs in thead.
+        # Preserve their row relationships when a value is a structure image.
+        head = table.find("thead", recursive=False)
+        if head and head.select_one("th + th img") and len(head.select("tr")) > 1:
+            head.name = "tbody"
+            for th in head.select("th"):
+                th.name = "td"
         rendered = normalize_text(
             render_table_markdown(table, label=label, caption=caption)
         )

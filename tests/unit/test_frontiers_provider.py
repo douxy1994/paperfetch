@@ -1,20 +1,24 @@
 from __future__ import annotations
-from unittest import mock
+
+import json
+import re
 from dataclasses import replace
 from pathlib import Path
-import re
-import json
+from unittest import mock
+
 import pytest
+
 from paper_fetch.extraction.image_payloads import image_mime_type_from_bytes
 from paper_fetch.providers.frontiers import FrontiersClient
 from paper_fetch.reason_codes import PDF_FALLBACK
+from paper_fetch.tracing import trace_event
 from tests.support._atypon_browser_workflow_provider_support import png_header
 from tests.support._paper_fetch_support import (
     FixtureHtmlTransport,
     build_pdf_bytes,
     http_response,
 )
-
+from tests.support.trace import trace_facts
 
 DOI = "10.3389/fmars.2023.1101972"
 LEGACY_FULL_URL = f"https://www.frontiersin.org/articles/{DOI}/full"
@@ -279,7 +283,9 @@ def test_frontiers_xml_route_fetches_canonical_jats_and_rewrites_figure_url() ->
     assert "Article metrics" not in rendered_markdown
     assert "Google Scholar" not in rendered_markdown
     assert "fmars-10-1101972-g001.tif" not in markdown
-    assert "fulltext:frontiers_xml_ok" in article.quality.source_trail
+    assert trace_facts(trace_event("fulltext", "frontiers_xml", "ok")) in trace_facts(
+        article.trace
+    )
     assert article.source == "frontiers_xml"
     assert article.quality.content_kind == "fulltext"
     assert article.quality.semantic_losses.table_layout_degraded_count == 0
@@ -755,8 +761,12 @@ def test_frontiers_pdf_fallback_rejects_html_xml_candidate() -> None:
     assert markdown == "Mock converter output. " * 120
     assert "Access Denied" not in markdown
     assert article.source == "frontiers_pdf"
-    assert "fulltext:frontiers_xml_fail" in article.quality.source_trail
-    assert "fulltext:frontiers_pdf_fallback_ok" in article.quality.source_trail
+    assert trace_facts(trace_event("fulltext", "frontiers_xml", "fail")) in trace_facts(
+        article.trace
+    )
+    assert trace_facts(
+        trace_event("fulltext", "frontiers_pdf_fallback", "ok")
+    ) in trace_facts(article.trace)
 
 
 def test_frontiers_catalog_routes_domain_publisher_and_doi_signals() -> None:

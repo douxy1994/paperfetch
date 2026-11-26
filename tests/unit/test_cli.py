@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import contextlib
 import io
 import json
@@ -12,13 +13,16 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
 from paper_fetch import cli as paper_fetch_cli
+from paper_fetch import service as paper_fetch
 from paper_fetch.config import DOWNLOAD_DIR_ENV_VAR
 from paper_fetch.logging_utils import emit_structured_log
-from paper_fetch import service as paper_fetch
 from paper_fetch.models import ArticleModel, Asset, Metadata, RenderOptions
 from paper_fetch.providers.base import ProviderFailure
+from paper_fetch.tracing import trace_event
 from tests.support._paper_fetch_support import build_envelope, sample_article
+from tests.support.trace import trace_facts
 
 
 class CliTests(unittest.TestCase):
@@ -47,16 +51,13 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             output_dir = Path(tmpdir)
             results_path = output_dir / "batch-results.jsonl"
-            args = SimpleNamespace(
-                batch_results=str(results_path),
+            command = paper_fetch_cli.BatchFetchCommand(
+                queries=("10.1000/first", "10.1000/second"),
+                options=paper_fetch_cli.FetchExecutionOptions(
+                    artifact_mode="markdown-assets",
+                ),
                 batch_concurrency=2,
-                format="markdown",
-                asset_profile="none",
-                include_refs="all",
-                max_tokens="full_text",
-                no_download=True,
-                save_markdown_to_disk=False,
-                output="-",
+                batch_results=str(results_path),
             )
             with (
                 mock.patch.object(
@@ -68,11 +69,9 @@ class CliTests(unittest.TestCase):
                 ),
             ):
                 exit_code = paper_fetch_cli.run_batch_fetch(
-                    args,
-                    queries=["10.1000/first", "10.1000/second"],
+                    command,
                     output_dir=output_dir,
                     runtime_env={},
-                    artifact_mode="markdown-assets",
                 )
 
             result_lines = [
@@ -169,7 +168,10 @@ class CliTests(unittest.TestCase):
         help_text = paper_fetch_cli.build_parser().format_help()
         normalized_help = " ".join(help_text.split())
 
-        self.assertIn("{fetch,auth,browser-preflight,doctor,update}", help_text)
+        self.assertIn(
+            "{fetch,lookup,resolve,check,fetch-assets,auth,browser-preflight,doctor,update}",
+            help_text,
+        )
         self.assertIn("Fetch one paper or a query-file batch.", help_text)
         self.assertIn("Open a headed browser", help_text)
         self.assertIn("Live-check browser-backed providers", help_text)
@@ -180,7 +182,7 @@ class CliTests(unittest.TestCase):
             (): (
                 "usage: paper-fetch",
                 "commands:",
-                "{fetch,auth,browser-preflight,doctor,update}",
+                "{fetch,lookup,resolve,check,fetch-assets,auth,browser-preflight,doctor,update}",
                 "Doctor performs static, network-free checks.",
             ),
             ("fetch",): (
@@ -188,9 +190,18 @@ class CliTests(unittest.TestCase):
                 "--format {markdown,json,both}",
                 "default: markdown",
                 "--artifact-mode {markdown-assets,all,none}",
-                "default: markdown-assets",
+                "preset default: none",
                 "--asset-profile {none,body,all}",
-                "default: body",
+                "default for the paper target: none",
+                f"platform-selected engine ({paper_fetch_cli.engine_name()} here)",
+                "paper-fetch doctor --catalog",
+                "Only the supplementary target downloads attachments by default.",
+                "Use all to download supplementary materials alongside the paper",
+            ),
+            ("lookup",): (
+                "usage: paper-fetch lookup",
+                "--doi DOI",
+                "--output-dir OUTPUT_DIR",
             ),
             ("auth",): (
                 "usage: paper-fetch auth",
@@ -206,7 +217,8 @@ class CliTests(unittest.TestCase):
             ),
             ("doctor",): (
                 "usage: paper-fetch doctor",
-                "--provider {crossref,elsevier",
+                "--provider PROVIDER",
+                "--catalog",
                 "--group {all,official,browser,direct,metadata}",
                 "--detail {full,compact}",
                 "without network access",
@@ -229,23 +241,6 @@ class CliTests(unittest.TestCase):
                 rendered = " ".join(stdout.getvalue().split()).replace("- ", "-")
                 for fragment in fragments:
                     self.assertIn(fragment, rendered)
-
-    def test_doctor_default_command_remains_replaceable(self) -> None:
-        registered: list[str] = []
-
-        def register_doctor(subparsers) -> None:
-            subparsers.add_parser("doctor", help="Injected doctor command.")
-            registered.append("doctor")
-
-        default_help = paper_fetch_cli.build_parser().format_help()
-        injected_help = paper_fetch_cli.build_parser(
-            doctor_registrar=register_doctor,
-        ).format_help()
-
-        self.assertEqual(registered, ["doctor"])
-        self.assertNotIn("Injected doctor command.", default_help)
-        self.assertIn("Inspect static provider configuration and local", default_help)
-        self.assertIn("Injected doctor command.", injected_help)
 
     def test_doctor_json_is_static_machine_readable_without_install_provenance(
         self,
@@ -341,28 +336,37 @@ class CliTests(unittest.TestCase):
         self.assertIn("does not belong to group", stderr.getvalue())
 
     def test_fetch_subparser_uses_current_fetch_defaults(self) -> None:
-        args = paper_fetch_cli.build_parser().parse_args(
-            [
-                "fetch",
-                "--artifact-mode",
-                "none",
-                "--asset-profile",
-                "all",
-                "--query",
-                "10.1000/example",
-            ]
-        )
+        argv = [
+            "fetch",
+            "--artifact-mode",
+            "none",
+            "--asset-profile",
+            "all",
+            "--query",
+            "10.1000/example",
+        ]
+        args = paper_fetch_cli.build_parser().parse_args(argv)
 
         self.assertEqual(args.query, "10.1000/example")
         self.assertEqual(args.artifact_mode, "none")
         self.assertEqual(args.asset_profile, "all")
-        self.assertEqual(args.format, "markdown")
-        self.assertEqual(args.output, "-")
+        self.assertIsNone(args.format)
+        self.assertIsNone(args.output)
+        self.assertIsNone(args.prefer_cache)
+
+        command = paper_fetch_cli.parse_cli_command(argv)
+        self.assertIsInstance(command, paper_fetch_cli.SingleFetchCommand)
+        assert isinstance(command, paper_fetch_cli.SingleFetchCommand)
+        self.assertEqual(command.query, "10.1000/example")
+        self.assertEqual(command.options.artifact_mode, "none")
+        self.assertEqual(command.options.asset_profile, "all")
+        self.assertEqual(command.options.output_plan.output_format, "markdown")
+        self.assertEqual(command.options.output_plan.output, "-")
 
     def test_argparse_errors_use_command_specific_usage_and_stderr(self) -> None:
         cases = (
             (["unknown-command"], "usage: paper-fetch ", "invalid choice"),
-            (["--unknown-option"], "usage: paper-fetch ", "required: _command"),
+            (["--unknown-option"], "usage: paper-fetch ", "required: command"),
             (
                 ["fetch", "--unknown-option"],
                 "usage: paper-fetch ",
@@ -381,7 +385,12 @@ class CliTests(unittest.TestCase):
                     paper_fetch_cli.main(argv)
 
                 self.assertEqual(raised.exception.code, 2)
-                self.assertEqual(stdout.getvalue(), "")
+                self.assertTrue(
+                    all(
+                        json.loads(line)["contract"] == "paper-fetch/receipt"
+                        for line in stdout.getvalue().splitlines()
+                    )
+                )
                 self.assertTrue(stderr.getvalue().startswith(usage))
                 self.assertIn(message, stderr.getvalue())
 
@@ -404,13 +413,17 @@ class CliTests(unittest.TestCase):
             )
 
         self.assertEqual(raised.exception.code, 2)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertTrue(
+            all(
+                json.loads(line)["contract"] == "paper-fetch/receipt"
+                for line in stdout.getvalue().splitlines()
+            )
+        )
         self.assertTrue(stderr.getvalue().startswith("usage: paper-fetch fetch "))
         self.assertIn("not allowed with argument", stderr.getvalue())
 
     def test_auth_ams_subcommand_invokes_generic_auth_helper(self) -> None:
         auth_result = SimpleNamespace(
-            storage_state_path=Path("/tmp/ams-storage-state.json"),
             profile_dir=Path("/tmp/ams-camoufox"),
             verified=True,
             final_url="https://journals.ametsoc.org/view/example.xml",
@@ -435,17 +448,15 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(stderr.getvalue(), "")
-        self.assertIn("AMS storage state:", stdout.getvalue())
+        self.assertIn("AMS profile dir:", stdout.getvalue())
         authenticate.assert_called_once()
         self.assertEqual(authenticate.call_args.kwargs["provider"], "ams")
 
     def test_auth_wiley_subcommand_invokes_generic_auth_helper(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            state_path = Path(tmpdir) / "storage-state.json"
             profile_dir = Path(tmpdir) / "publisher-browser-profiles" / "wiley"
             target_url = "https://onlinelibrary.wiley.com/doi/full/10.1111/example"
             auth_result = SimpleNamespace(
-                storage_state_path=state_path,
                 profile_dir=profile_dir,
                 verified=True,
                 final_url=target_url,
@@ -481,7 +492,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertEqual(stderr.getvalue(), "")
             rendered = stdout.getvalue()
-            self.assertIn("Wiley storage state:", rendered)
+            self.assertIn("Wiley profile dir:", rendered)
             self.assertIn("Wiley profile dir:", rendered)
             self.assertIn(
                 "Wiley native profile verified: True",
@@ -516,7 +527,12 @@ class CliTests(unittest.TestCase):
             sys.argv = original_argv
 
         self.assertEqual(exit_code, 1)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertTrue(
+            all(
+                json.loads(line)["contract"] == "paper-fetch/receipt"
+                for line in stdout.getvalue().splitlines()
+            )
+        )
         payload = json.loads(stderr.getvalue())
         self.assertEqual(payload["status"], "not_configured")
         self.assertEqual(payload["reason"], "CloakBrowser missing.")
@@ -537,7 +553,7 @@ class CliTests(unittest.TestCase):
                 stage="complete",
                 target_url="https://onlinelibrary.wiley.com/doi/full/10.1111/gcb.16414",
                 final_url="https://onlinelibrary.wiley.com/doi/full/10.1111/gcb.16414",
-                storage_state_path=state_path,
+                profile_dir=state_path,
             )
             stdout = io.StringIO()
             stderr = io.StringIO()
@@ -570,7 +586,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(stderr.getvalue(), "")
             rendered = stdout.getvalue()
             self.assertIn("ok: Wiley (wiley)", rendered)
-            self.assertIn("Storage state:", rendered)
+            self.assertIn("Profile directory:", rendered)
             run_preflight.assert_called_once()
             kwargs = run_preflight.call_args.kwargs
             self.assertEqual(kwargs["providers"], ["wiley"])
@@ -684,6 +700,8 @@ class CliTests(unittest.TestCase):
                     "fetch",
                     "--query",
                     "10.1016/test",
+                    "--output",
+                    "-",
                     "--format",
                     output_format,
                     "--artifact-mode",
@@ -751,7 +769,12 @@ class CliTests(unittest.TestCase):
                     sys.argv = original_argv
 
                 self.assertEqual(exit_code, 0)
-                self.assertEqual(stdout.getvalue(), "")
+                self.assertTrue(
+                    all(
+                        json.loads(line)["contract"] == "paper-fetch/receipt"
+                        for line in stdout.getvalue().splitlines()
+                    )
+                )
                 self.assertTrue(output_path.exists())
                 self.assertIn(
                     "# Example Article", output_path.read_text(encoding="utf-8")
@@ -801,7 +824,12 @@ class CliTests(unittest.TestCase):
                 sys.argv = original_argv
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertTrue(output_path.exists())
             self.assertIn("# Example Article", output_path.read_text(encoding="utf-8"))
@@ -859,7 +887,12 @@ class CliTests(unittest.TestCase):
                 sys.argv = original_argv
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             rendered = output_path.read_text(encoding="utf-8")
             self.assertIn("![Figure 1](https://example.test/figure-1.png)", rendered)
@@ -925,7 +958,12 @@ class CliTests(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             self.assertEqual(stderr.getvalue(), "")
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(captured["modes"], {"article", "markdown"})
             saved_path = output_dir / "Example_et_al_2026_Example_Article.md"
             self.assertTrue(saved_path.exists())
@@ -976,7 +1014,12 @@ class CliTests(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             self.assertEqual(stderr.getvalue(), "")
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(captured["modes"], {"article", "markdown"})
             self.assertTrue(
                 (output_dir / "Example_et_al_2026_Example_Article.md").exists()
@@ -1009,11 +1052,16 @@ class CliTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
-                exit_code = paper_fetch_cli.main(["fetch", "--query", "10.1016/test"])
+                exit_code = paper_fetch_cli.main(
+                    ["fetch", "--query", "10.1016/test", "--prefer-cache"]
+                )
 
             self.assertEqual(exit_code, 0)
             self.assertEqual(stderr.getvalue(), "")
-            self.assertIn("# Example Article", stdout.getvalue())
+            self.assertIn(
+                "# Example Article",
+                Path(json.loads(stdout.getvalue())["body_path"]).read_text(),
+            )
             self.assertEqual(captured["context"].download_dir, output_dir)
             self.assertTrue(
                 (output_dir / "Example_et_al_2026_Example_Article.md").exists()
@@ -1046,7 +1094,12 @@ class CliTests(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, 1)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(fetch_mock.call_count, 0)
             payload = json.loads(stderr.getvalue())
             self.assertEqual(payload["status"], "error")
@@ -1087,7 +1140,12 @@ class CliTests(unittest.TestCase):
                 )
 
             self.assertEqual(calls, ["fetch"])
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertFalse(output_path.parent.exists())
 
@@ -1143,7 +1201,12 @@ class CliTests(unittest.TestCase):
 
                 self.assertEqual(exit_code, 0)
                 self.assertEqual(stderr.getvalue(), "")
-                self.assertEqual(stdout.getvalue(), "")
+                self.assertTrue(
+                    all(
+                        json.loads(line)["contract"] == "paper-fetch/receipt"
+                        for line in stdout.getvalue().splitlines()
+                    )
+                )
                 self.assertTrue((output_dir / expected_name).exists())
                 payload = json.loads(
                     (output_dir / expected_name).read_text(encoding="utf-8")
@@ -1195,7 +1258,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertEqual(stderr.getvalue(), "")
             self.assertIn("# Example Article", stdout.getvalue())
-            self.assertTrue(
+            self.assertFalse(
                 (output_dir / "Example_et_al_2026_Example_Article.md").exists()
             )
 
@@ -1218,6 +1281,7 @@ class CliTests(unittest.TestCase):
                 "--query",
                 "10.1016/test",
                 "--save-markdown",
+                "--prefer-cache",
             ]
             try:
                 with (
@@ -1340,12 +1404,15 @@ class CliTests(unittest.TestCase):
                 (output_dir / "Example_et_al_2026_Example_Article.md").exists()
             )
             self.assertIn(
-                "download:markdown_skipped_no_fulltext", envelope.source_trail
+                trace_facts(
+                    trace_event("download", "markdown_skipped_no_fulltext", "info")
+                ),
+                trace_facts(envelope.trace),
             )
             self.assertTrue(
                 any(
                     "nothing written to disk" in warning
-                    for warning in envelope.warnings
+                    for warning in envelope.quality.warnings
                 )
             )
 
@@ -1413,10 +1480,15 @@ class CliTests(unittest.TestCase):
                 sys.argv = original_argv
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertEqual(captured["modes"], {"article", "markdown"})
-            self.assertEqual(captured["context"].download_dir, output_dir)
+            self.assertNotEqual(captured["context"].download_dir, output_dir)
             rendered = output_path.read_text(encoding="utf-8")
             self.assertIn("![Figure 1](10.1016_test_assets/figure-1.png)", rendered)
             self.assertNotIn(str(figure_path), rendered)
@@ -1988,7 +2060,12 @@ class CliTests(unittest.TestCase):
                 sys.argv = original_argv
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             payload = json.loads(output_path.read_text(encoding="utf-8"))
             self.assertIn(
@@ -1996,7 +2073,7 @@ class CliTests(unittest.TestCase):
             )
             self.assertNotIn(str(figure_path), payload["markdown"])
 
-    def test_main_defaults_to_markdown_assets_body_and_full_text(self) -> None:
+    def test_main_defaults_to_temporary_read_without_assets(self) -> None:
         article = sample_article()
         captured: dict[str, object] = {}
 
@@ -2036,7 +2113,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(
                 captured["render"],
                 RenderOptions(
-                    include_refs=None, asset_profile="body", max_tokens="full_text"
+                    include_refs="all", asset_profile="none", max_tokens="full_text"
                 ),
             )
             self.assertEqual(
@@ -2044,13 +2121,16 @@ class CliTests(unittest.TestCase):
                 paper_fetch.FetchStrategy(
                     allow_metadata_only_fallback=True,
                     preferred_providers=None,
-                    asset_profile="body",
+                    asset_profile="none",
                 ),
             )
-            self.assertEqual(captured["context"].artifact_mode, "markdown-assets")
-            self.assertEqual(captured["context"].download_dir, output_dir)
+            self.assertEqual(captured["context"].artifact_mode, "none")
+            self.assertNotEqual(captured["context"].download_dir, output_dir)
             self.assertTrue(
-                (output_dir / "Example_et_al_2026_Example_Article.md").exists()
+                (
+                    captured["context"].download_dir
+                    / "Example_et_al_2026_Example_Article.md"
+                ).exists()
             )
 
     def test_main_markdown_assets_writes_json_or_both_primary_output_and_markdown_artifact(
@@ -2081,6 +2161,8 @@ class CliTests(unittest.TestCase):
                     "fetch",
                     "--query",
                     "10.1016/test",
+                    "--artifact-mode",
+                    "markdown-assets",
                     "--format",
                     output_format,
                     "--output-dir",
@@ -2103,7 +2185,12 @@ class CliTests(unittest.TestCase):
 
                 self.assertEqual(exit_code, 0)
                 self.assertEqual(stderr.getvalue(), "")
-                self.assertEqual(stdout.getvalue(), "")
+                self.assertTrue(
+                    all(
+                        json.loads(line)["contract"] == "paper-fetch/receipt"
+                        for line in stdout.getvalue().splitlines()
+                    )
+                )
                 self.assertTrue((output_dir / expected_name).exists())
                 self.assertTrue(
                     (output_dir / "Example_et_al_2026_Example_Article.md").exists()
@@ -2148,7 +2235,12 @@ class CliTests(unittest.TestCase):
                 sys.argv = original_argv
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertEqual(captured["context"].artifact_mode, "none")
             self.assertEqual(captured["context"].download_dir, output_dir)
@@ -2196,7 +2288,12 @@ class CliTests(unittest.TestCase):
                 sys.argv = original_argv
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertEqual(captured["context"].artifact_mode, "none")
             self.assertEqual(captured["context"].download_dir, output_dir)
@@ -2250,7 +2347,10 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(stderr.getvalue(), "")
                 self.assertEqual(captured["render"].asset_profile, asset_profile)
                 self.assertEqual(captured["strategy"].asset_profile, asset_profile)
-                self.assertEqual(captured["context"].artifact_mode, "markdown-assets")
+                self.assertEqual(
+                    captured["context"].artifact_mode,
+                    "none" if asset_profile == "none" else "markdown-assets",
+                )
 
     def test_read_query_file_ignores_blank_lines_and_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2298,7 +2398,12 @@ class CliTests(unittest.TestCase):
                 )
 
             self.assertEqual(raised.exception.code, 2)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertIn("not allowed with argument", stderr.getvalue())
 
     def test_main_rejects_empty_query_file(self) -> None:
@@ -2324,7 +2429,12 @@ class CliTests(unittest.TestCase):
                 paper_fetch_cli.main(["fetch", "--query-file", str(query_file)])
 
             self.assertEqual(raised.exception.code, 2)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertIn("query file did not contain any queries", stderr.getvalue())
 
     def test_main_rejects_batch_concurrency_out_of_range(self) -> None:
@@ -2341,7 +2451,12 @@ class CliTests(unittest.TestCase):
             )
 
         self.assertEqual(raised.exception.code, 2)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertTrue(
+            all(
+                json.loads(line)["contract"] == "paper-fetch/receipt"
+                for line in stdout.getvalue().splitlines()
+            )
+        )
         self.assertIn("batch-concurrency", stderr.getvalue())
 
     def test_main_batch_writes_markdown_files_and_results_jsonl(self) -> None:
@@ -2404,7 +2519,12 @@ class CliTests(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertTrue(output_dir.is_dir())
             self.assertEqual(len(captured), 2)
@@ -2420,13 +2540,10 @@ class CliTests(unittest.TestCase):
                 all(item["modes"] == {"article", "markdown"} for item in captured)
             )
             self.assertTrue(
-                all(item["render"].asset_profile == "body" for item in captured)
+                all(item["render"].asset_profile == "none" for item in captured)
             )
             self.assertTrue(
-                all(
-                    item["context"].artifact_mode == "markdown-assets"
-                    for item in captured
-                )
+                all(item["context"].artifact_mode == "none" for item in captured)
             )
             self.assertTrue(
                 all(item["context"].download_dir == output_dir for item in captured)
@@ -2449,7 +2566,13 @@ class CliTests(unittest.TestCase):
             self.assertTrue(
                 all(
                     [artifact["kind"] for artifact in item["output_artifacts"]]
-                    == ["primary_markdown"]
+                    == [
+                        "primary_markdown",
+                        "reading_markdown",
+                        "section_index",
+                        "image_index",
+                        "diagnostic",
+                    ]
                     for item in result_lines
                 )
             )
@@ -2480,6 +2603,13 @@ class CliTests(unittest.TestCase):
 
             with (
                 mock.patch.object(
+                    paper_fetch_cli,
+                    "resolve_paper",
+                    return_value=paper_fetch.ResolvedQuery(
+                        query="url", query_kind="url"
+                    ),
+                ),
+                mock.patch.object(
                     paper_fetch_cli, "build_runtime_env", return_value={}
                 ),
                 mock.patch.object(
@@ -2506,8 +2636,13 @@ class CliTests(unittest.TestCase):
                     ]
                 )
 
-            self.assertEqual(exit_code, 0)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(exit_code, 1)
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             expected_names = {
                 "unknown_unknown_article_74e87976ecc179f5.both.json",
@@ -2543,7 +2678,9 @@ class CliTests(unittest.TestCase):
                 "in diurnal temperature variations"
             ),
             authors=["Annu Panwar", "Maik Renner", "Axel Kleidon"],
-            published="20 October 2020",
+            publication_dates=[
+                {"kind": "unspecified", "value": "20 October 2020", "source": "test"}
+            ],
         )
 
         self.assertEqual(
@@ -2553,7 +2690,9 @@ class CliTests(unittest.TestCase):
             "Panwar_et_al_2020_Imprints_of_evaporative_conditions_and_vegetation_"
             "type_in_diurnal_temperature_variations.md",
         )
-        self.assertEqual(article.metadata.published, "20 October 2020")
+        self.assertEqual(
+            article.metadata.publication_dates[0]["value"], "20 October 2020"
+        )
 
     def test_formatted_output_filename_prefers_fallback_query_doi(self) -> None:
         envelope = build_envelope(
@@ -2636,13 +2775,18 @@ class CliTests(unittest.TestCase):
                     ]
                 )
 
-            self.assertEqual(exit_code, 3)
+            self.assertEqual(exit_code, 1)
             self.assertEqual(calls, ["10.1000/a", "10.1000/b", "10.1000/c"])
             self.assertEqual(
                 resolved_queries,
                 ["10.1000/a", "10.1000/b", "10.1000/c"],
             )
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             self.assertEqual(stderr.getvalue(), "")
             self.assertTrue(
                 (output_dir / "Example_et_al_2026_Article_10.1000_a.md").exists()
@@ -2757,7 +2901,7 @@ class CliTests(unittest.TestCase):
             for artifact in record["output_artifacts"]
             if artifact["kind"] == "diagnostic"
         ]
-        self.assertEqual(len(diagnostic_artifacts), 2)
+        self.assertEqual(len(diagnostic_artifacts), 3)
         self.assertTrue(
             all(
                 artifact["verification_status"] == "verified"
@@ -2773,80 +2917,55 @@ class CliTests(unittest.TestCase):
 
     def test_compute_modes_covers_stdout_file_both_and_save_markdown(self) -> None:
         self.assertEqual(
-            paper_fetch_cli._compute_modes(
-                SimpleNamespace(
-                    format="markdown",
+            paper_fetch_cli.compute_output_modes(
+                paper_fetch_cli.FetchOutputPlan(
+                    output_format="markdown",
                     output="-",
-                    save_markdown=False,
-                    no_download=False,
+                    save_markdown_to_disk=False,
                 )
             ),
             {"markdown"},
         )
         self.assertEqual(
-            paper_fetch_cli._compute_modes(
-                SimpleNamespace(
-                    format="markdown",
+            paper_fetch_cli.compute_output_modes(
+                paper_fetch_cli.FetchOutputPlan(
+                    output_format="markdown",
                     output="/tmp/out.md",
-                    save_markdown=False,
-                    no_download=False,
+                    save_markdown_to_disk=False,
                 )
             ),
             {"article", "markdown"},
         )
         self.assertEqual(
-            paper_fetch_cli._compute_modes(
-                SimpleNamespace(
-                    format="markdown",
+            paper_fetch_cli.compute_output_modes(
+                paper_fetch_cli.FetchOutputPlan(
+                    output_format="markdown",
                     output="-",
-                    save_markdown=False,
-                    no_download=False,
+                    save_markdown_to_disk=False,
                     primary_output_to_output_dir=True,
                 )
             ),
             {"article", "markdown"},
         )
         self.assertEqual(
-            paper_fetch_cli._compute_modes(
-                SimpleNamespace(
-                    format="both", output="-", save_markdown=False, no_download=True
+            paper_fetch_cli.compute_output_modes(
+                paper_fetch_cli.FetchOutputPlan(
+                    output_format="both",
+                    output="-",
+                    save_markdown_to_disk=False,
                 )
             ),
             {"article", "markdown"},
         )
         self.assertEqual(
-            paper_fetch_cli._compute_modes(
-                SimpleNamespace(
-                    format="json", output="-", save_markdown=True, no_download=True
+            paper_fetch_cli.compute_output_modes(
+                paper_fetch_cli.FetchOutputPlan(
+                    output_format="json",
+                    output="-",
+                    save_markdown_to_disk=True,
                 )
             ),
             {"article", "markdown"},
-        )
-
-    def test_exit_code_for_error_maps_specific_statuses(self) -> None:
-        self.assertEqual(
-            paper_fetch_cli.exit_code_for_error(
-                paper_fetch.PaperFetchFailure("ambiguous", "Need user confirmation.")
-            ),
-            2,
-        )
-        self.assertEqual(
-            paper_fetch_cli.exit_code_for_error(
-                ProviderFailure("no_access", "Forbidden")
-            ),
-            3,
-        )
-        self.assertEqual(
-            paper_fetch_cli.exit_code_for_error(
-                ProviderFailure("rate_limited", "Slow down")
-            ),
-            4,
-        )
-        self.assertEqual(
-            paper_fetch_cli.exit_code_for_error(
-                ProviderFailure("error", "Unexpected provider error")
-            ),
-            1,
         )
 
     def test_main_reports_ambiguous_errors_as_json(self) -> None:
@@ -2865,6 +2984,11 @@ class CliTests(unittest.TestCase):
             sys.argv = ["paper_fetch.py", "fetch", "--query", "ambiguous title"]
             try:
                 with (
+                    mock.patch.object(
+                        paper_fetch_cli,
+                        "resolve_paper",
+                        side_effect=paper_fetch_cli.fetch_paper,
+                    ),
                     contextlib.redirect_stdout(stdout),
                     contextlib.redirect_stderr(stderr),
                 ):
@@ -2872,8 +2996,13 @@ class CliTests(unittest.TestCase):
             finally:
                 sys.argv = original_argv
 
-            self.assertEqual(exit_code, 2)
-            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(exit_code, 1)
+            self.assertTrue(
+                all(
+                    json.loads(line)["contract"] == "paper-fetch/receipt"
+                    for line in stdout.getvalue().splitlines()
+                )
+            )
             payload = json.loads(stderr.getvalue())
             self.assertEqual(payload["status"], "ambiguous")
             self.assertEqual(payload["candidates"][0]["doi"], "10.1000/a")
@@ -2883,7 +3012,7 @@ class CliTests(unittest.TestCase):
     def test_main_reports_provider_failure_status_and_exit_code(self) -> None:
         original_fetch = paper_fetch_cli.fetch_paper
         try:
-            for code, expected_exit_code in (
+            for code, _expected_exit_code in (
                 ("no_access", 3),
                 ("rate_limited", 4),
                 ("error", 1),
@@ -2904,9 +3033,125 @@ class CliTests(unittest.TestCase):
                 finally:
                     sys.argv = original_argv
 
-                self.assertEqual(exit_code, expected_exit_code)
+                self.assertEqual(exit_code, 1)
                 payload = json.loads(stderr.getvalue())
                 self.assertEqual(payload["status"], code)
                 self.assertIn("failure", payload["reason"])
         finally:
             paper_fetch_cli.fetch_paper = original_fetch
+
+
+def test_cli_read_and_archive_presets_preserve_explicit_output_and_asset_options(
+    monkeypatch, tmp_path, capsys
+):
+    seen = []
+
+    def fetch(*args, **kwargs):
+        seen.append(kwargs)
+        return build_envelope(sample_article())
+
+    monkeypatch.setattr(paper_fetch_cli, "fetch_paper", fetch)
+    root = tmp_path / "reading"
+    assert (
+        paper_fetch_cli.main(
+            [
+                "fetch",
+                "--preset",
+                "temporary_read",
+                "--query",
+                "10.1016/test",
+                "--output-dir",
+                str(root),
+                "--output",
+                "-",
+                "--progress",
+                "text",
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr()
+    assert "# Example Article" in output.out
+    assert "acceptance=degraded scope=fulltext" in output.err
+    assert list(root.rglob("*.md"))
+    assert seen[-1]["render"].include_refs == "all"
+    assert seen[-1]["strategy"].asset_profile == "none"
+    archive = tmp_path / "archive"
+    assert (
+        paper_fetch_cli.main(
+            [
+                "fetch",
+                "--preset",
+                "archive",
+                "--query",
+                "10.1016/test",
+                "--output-dir",
+                str(archive),
+                "--progress",
+                "text",
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr()
+    paths = list(archive.glob("*.md"))
+    receipt = json.loads(output.out)
+    assert len(paths) == 1 and str(paths[0]) in receipt["output_paths"]
+    assert receipt["contract"] == "paper-fetch/receipt"
+    assert f"receipts={Path(receipt['manifest_path']).parents[1]}" in output.err
+    explicit = tmp_path / "chosen.json"
+    assert (
+        paper_fetch_cli.main(
+            [
+                "fetch",
+                "--preset=archive",
+                "--query",
+                "10.1016/test",
+                "--output-dir",
+                str(archive),
+                "--format=json",
+                "--output",
+                str(explicit),
+                "--asset-profile=body",
+                "--include-refs=none",
+                "--max-tokens=100",
+                "--overwrite",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(explicit.read_text())["doi"] == "10.1016/test"
+    assert seen[-1]["strategy"].asset_profile == "body"
+    assert seen[-1]["render"].include_refs == "none"
+    assert seen[-1]["render"].max_tokens == 100
+
+
+def test_cli_material_archive_and_explicit_overrides():
+    for flags, expected in [
+        ([], ("all", "markdown-assets")),
+        (["--artifact-mode=none"], ("all", "none")),
+        (["--asset-profile=none"], ("none", "markdown-assets")),
+    ]:
+        raw = [
+            "fetch",
+            "--preset=archive",
+            "--query=x",
+            "--target=supplementary",
+            *flags,
+        ]
+        command = paper_fetch_cli.parse_cli_command(raw)
+        assert isinstance(command, paper_fetch_cli.SingleFetchCommand)
+        assert (
+            command.options.asset_profile,
+            command.options.artifact_mode,
+        ) == expected
+
+
+def test_doctor_catalog_is_shared_and_suggests_only_unique_provider_ids(capsys):
+    from paper_fetch.catalog_payload import provider_catalog_payload
+
+    assert paper_fetch_cli.main(["doctor", "--catalog", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == provider_catalog_payload()
+    with unittest.TestCase().assertRaises(SystemExit):
+        paper_fetch_cli.main(["doctor", "--provider", "nature"])
+    assert "springer" in capsys.readouterr().err

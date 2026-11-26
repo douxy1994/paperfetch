@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Mapping
 
 from dotenv import dotenv_values
 from platformdirs import user_config_path, user_data_path
@@ -17,7 +17,7 @@ DEFAULT_USER_CONFIG_DIR = user_config_path(APP_NAME, appauthor=False)
 DEFAULT_USER_ENV_FILE = DEFAULT_USER_CONFIG_DIR / ".env"
 DEFAULT_USER_DATA_DIR = user_data_path(APP_NAME, appauthor=False)
 DEFAULT_XDG_DATA_HOME = DEFAULT_USER_DATA_DIR.parent
-DEFAULT_MCP_DOWNLOAD_DIR = DEFAULT_USER_DATA_DIR / "downloads"
+DEFAULT_CACHE_DOWNLOAD_DIR = DEFAULT_USER_DATA_DIR / "downloads"
 DEFAULT_CLI_DOWNLOAD_DIR = Path("live-downloads")
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -55,18 +55,6 @@ HTTP_POOL_MAXSIZE_ENV_VAR = "PAPER_FETCH_HTTP_POOL_MAXSIZE"
 HTTP_PER_HOST_CONCURRENCY_ENV_VAR = "PAPER_FETCH_HTTP_PER_HOST_CONCURRENCY"
 ASSET_DOWNLOAD_CONCURRENCY_ENV_VAR = "PAPER_FETCH_ASSET_DOWNLOAD_CONCURRENCY"
 DEFAULT_ASSET_DOWNLOAD_CONCURRENCY = 4
-AMS_STORAGE_STATE_JSON_ENV_VAR = "PAPER_FETCH_AMS_STORAGE_STATE_JSON"
-WILEY_STORAGE_STATE_JSON_ENV_VAR = "PAPER_FETCH_WILEY_STORAGE_STATE_JSON"
-WILEY_PROFILE_DIR_ENV_VAR = "PAPER_FETCH_WILEY_PROFILE_DIR"
-
-
-def browser_env_value(
-    env: Mapping[str, str],
-    generic_name: str,
-) -> str:
-    """Resolve a browser setting from its current environment variable."""
-
-    return str(env.get(generic_name, "")).strip()
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -262,7 +250,7 @@ def resolve_cli_download_dir(env: Mapping[str, str] | None = None) -> Path:
     return preferred
 
 
-def resolve_mcp_download_dir(env: Mapping[str, str] | None = None) -> Path:
+def resolve_cache_download_dir(env: Mapping[str, str] | None = None) -> Path:
     configured = _configured_download_dir(env)
     return configured or (resolve_user_data_dir(env) / "downloads")
 

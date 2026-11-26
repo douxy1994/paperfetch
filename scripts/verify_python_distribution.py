@@ -5,16 +5,17 @@ from __future__ import annotations
 
 import argparse
 import base64
-from configparser import ConfigParser
 import csv
-from email.parser import BytesParser
 import hashlib
 import io
-from pathlib import Path, PurePosixPath
 import stat
 import tarfile
 import zipfile
+from configparser import ConfigParser
+from email.parser import BytesParser
+from pathlib import Path, PurePosixPath
 
+from packaging.requirements import Requirement
 from packaging.utils import (
     canonicalize_name,
     parse_sdist_filename,
@@ -22,11 +23,9 @@ from packaging.utils import (
 )
 from packaging.version import Version
 
-
 _DISTRIBUTION = "paper-fetch-skill"
 _REQUIRED_CONSOLE_SCRIPTS = {
     "paper-fetch": "paper_fetch.cli:main",
-    "paper-fetch-mcp": "paper_fetch.mcp.server:main",
     "paper-fetch-install-formula-tools": "paper_fetch.formula.install:main",
     "paper-fetch-install-image-tools": "paper_fetch.image_tools.install:main",
 }
@@ -39,7 +38,7 @@ _REQUIRED_PACKAGE_PATHS = {
     "paper_fetch/resources/formula/package-lock.json",
     "paper_fetch/resources/formula/package.json",
     "paper_fetch/resources/journal_routes/journal-routes-v1.json",
-    "paper_fetch/resources/manifest/manifest-record-v2.schema.json",
+    "paper_fetch/resources/manifest/manifest-record-v3.schema.json",
 }
 _REQUIRED_SKILL_PATHS = {
     "share/paper-fetch-skill/skills/paper-fetch-skill/SKILL.md",
@@ -57,6 +56,7 @@ _FORBIDDEN_PARTS = {
     "node_modules",
     "onboarding",
     "paper_fetch_devtools",
+    "mcp",
     "tests",
 }
 
@@ -82,6 +82,8 @@ def _parse_console_scripts(payload: str) -> dict[str, str]:
 
 def _assert_console_scripts(payload: bytes, label: str) -> None:
     actual = _parse_console_scripts(payload.decode("utf-8"))
+    if "paper-fetch-mcp" in actual:
+        raise ValueError(f"{label} contains removed MCP entrypoint")
     missing = {
         name: target
         for name, target in _REQUIRED_CONSOLE_SCRIPTS.items()
@@ -98,6 +100,11 @@ def _assert_distribution_metadata(
     label: str,
 ) -> None:
     metadata = BytesParser().parsebytes(payload, headersonly=True)
+    if any(
+        canonicalize_name(Requirement(item).name) == "mcp"
+        for item in metadata.get_all("Requires-Dist", [])
+    ):
+        raise ValueError(f"{label} depends on removed MCP protocol")
     name = str(metadata.get("Name") or "").strip()
     version = str(metadata.get("Version") or "").strip()
     if canonicalize_name(name) != canonicalize_name(_DISTRIBUTION):

@@ -1,34 +1,34 @@
 from __future__ import annotations
-from __future__ import annotations
-import unittest
-from tests.golden_criteria import golden_criteria_scenario_asset
-from paper_fetch.models import (
-    SectionHint,
-    article_from_markdown,
-)
-from types import SimpleNamespace
+
 import json
+import unittest
+from types import SimpleNamespace
 from unittest import mock
+
 from paper_fetch import service as paper_fetch
+from paper_fetch.markdown.images import render_markdown_image, short_image_alt
 from paper_fetch.models import (
-    Asset,
-    ArticleModel,
     EXTRACTION_REVISION,
-    Metadata,
-    Quality,
     QUALITY_FLAG_ACCESS_GATE_DETECTED,
     QUALITY_FLAG_WEAK_BODY_STRUCTURE,
+    ArticleModel,
+    Asset,
+    Metadata,
+    Quality,
     Reference,
     RenderOptions,
     Section,
+    SectionHint,
     TokenEstimateBreakdown,
+    article_from_markdown,
     article_from_structure,
     estimate_tokens,
     metadata_only_article,
     normalize_markdown_text,
 )
 from paper_fetch.models.render import is_table_like_figure_asset
-from paper_fetch.markdown.images import render_markdown_image, short_image_alt
+from paper_fetch.tracing import trace_event
+from tests.golden_criteria import golden_criteria_scenario_asset
 from tests.support._paper_fetch_support import sample_article
 
 
@@ -342,7 +342,7 @@ class ModelsRenderTests(unittest.TestCase):
             Asset(kind="figure", heading="Figure 1", caption="Overview figure."),
         ]
 
-        markdown = article.to_ai_markdown(include_figures="inline", max_tokens=600)
+        markdown = article.to_ai_markdown(asset_profile="body", max_tokens=600)
 
         self.assertIn("## Figures", markdown)
         self.assertIn("- Figure 1: Overview figure.", markdown)
@@ -551,10 +551,10 @@ class ModelsRenderTests(unittest.TestCase):
             "[Supplementary Data](downloads/supplement.csv)", envelope.markdown
         )
         self.assertIs(envelope.quality, article.quality)
-        self.assertIs(envelope.warnings, article.quality.warnings)
-        self.assertIs(envelope.source_trail, article.quality.source_trail)
+        self.assertIs(envelope.quality.warnings, article.quality.warnings)
+        self.assertIs(envelope.trace, article.trace)
         self.assertIs(
-            envelope.token_estimate_breakdown,
+            envelope.quality.token_estimate_breakdown,
             article.quality.token_estimate_breakdown,
         )
         self.assertTrue(
@@ -563,7 +563,7 @@ class ModelsRenderTests(unittest.TestCase):
                 "content_kind",
                 "has_abstract",
                 "warnings",
-                "source_trail",
+                "events",
                 "token_estimate",
                 "token_estimate_breakdown",
             }.isdisjoint(vars(envelope))
@@ -571,8 +571,8 @@ class ModelsRenderTests(unittest.TestCase):
         self.assertEqual(envelope.quality.extraction_revision, EXTRACTION_REVISION)
         self.assertEqual(envelope.quality.content_kind, article.quality.content_kind)
 
-        envelope.warnings.append("projected warning")
-        envelope.token_estimate = 321
+        envelope.quality.warnings.append("projected warning")
+        envelope.quality.token_estimate = 321
 
         self.assertIn("projected warning", article.quality.warnings)
         self.assertEqual(article.quality.token_estimate, 321)
@@ -583,16 +583,16 @@ class ModelsRenderTests(unittest.TestCase):
             ("custom_runtime_source", [], "custom_runtime_source"),
             (
                 "custom_runtime_source",
-                ["fallback:metadata_only"],
+                [trace_event("fallback", "metadata_only", "info")],
                 "metadata_only",
             ),
         )
 
-        for source, source_trail, expected in cases:
-            with self.subTest(source=source, source_trail=source_trail):
+        for source, events, expected in cases:
+            with self.subTest(source=source, events=events):
                 article = sample_article()
                 article.source = source
-                article.quality.source_trail = source_trail
+                article.trace = events
 
                 envelope = paper_fetch.build_fetch_envelope(
                     article, modes={"article"}, render=RenderOptions()

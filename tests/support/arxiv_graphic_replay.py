@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from paper_fetch.models import FetchEnvelope
+from paper_fetch.models import FetchEnvelope, Quality
 from paper_fetch.providers._arxiv_html import _extract_arxiv_html_markdown
 from paper_fetch.providers.arxiv import ArxivClient
 from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
@@ -105,9 +105,9 @@ def graphic_acceptance(article, markdown, *, require_local):
         FetchEnvelope(
             doi=article.doi,
             source=article.source,
-            has_fulltext=True,
             article=article,
             markdown=markdown,
+            quality=Quality(has_fulltext=True),
         ),
         asset_profile="body",
         require_local_body_assets=require_local,

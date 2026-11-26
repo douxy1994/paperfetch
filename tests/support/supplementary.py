@@ -1,7 +1,7 @@
 """Small deterministic supplementary task fixtures shared across test layers."""
 
 from paper_fetch.acquisition import AcquisitionProvenance
-from paper_fetch.models import FetchEnvelope, Metadata, SupplementaryResult
+from paper_fetch.models import FetchEnvelope, Metadata, Quality, SupplementaryResult
 from paper_fetch.tracing import trace_event
 
 DOI = "10.1371/journal.pone.0000001"
@@ -22,7 +22,6 @@ def envelope(assets=None, *, failures=None, complete=True):
         doi=DOI,
         source="plos",
         target="supplementary",
-        has_fulltext=False,
         metadata=Metadata(title="Attachment contract"),
         markdown="",
         supplementary=SupplementaryResult(
@@ -39,4 +38,5 @@ def envelope(assets=None, *, failures=None, complete=True):
             transport="http",
         ),
         trace=[trace_event("supplementary", "plos", "success")],
+        quality=Quality(has_fulltext=False),
     )

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BUNDLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON_BIN="${PAPER_FETCH_OFFLINE_PYTHON_BIN:-python3}"
+PYTHON_BIN="${PAPER_FETCH_OFFLINE_PYTHON_BIN:-}"
 PRESET="headless"
 MERGE_USER_CONFIG=0
 RUN_SMOKE=1
@@ -23,11 +23,8 @@ HOST_ARCH=""
 
 MANAGED_BEGIN="# BEGIN paper-fetch offline managed"
 MANAGED_END="# END paper-fetch offline managed"
-CODEX_MANAGED_BEGIN="# BEGIN paper-fetch installer managed"
-CODEX_MANAGED_END="# END paper-fetch installer managed"
 SKILL_NAME="paper-fetch-skill"
-MCP_NAME="paper-fetch"
-MCP_ENV_KEYS=(
+RUNTIME_ENV_KEYS=(
   PYTHONUTF8
   PYTHONIOENCODING
   PAPER_FETCH_ENV_FILE
@@ -35,6 +32,7 @@ MCP_ENV_KEYS=(
   PAPER_FETCH_FORMULA_TOOLS_DIR
   PAPER_FETCH_IMAGE_TOOLS_DIR
   MATHML_TO_LATEX_NODE_BIN
+  PLAYWRIGHT_NODEJS_PATH
   PAPER_FETCH_BROWSER_HEADLESS
 )
 OFFLINE_ENV_KEYS=()
@@ -76,49 +74,40 @@ manifest = json.load(open(sys.argv[1], encoding="utf-8"))
 print("installer_manifest_values")
 print(manifest["managed_blocks"]["offline"]["begin"])
 print(manifest["managed_blocks"]["offline"]["end"])
-print(manifest["managed_blocks"]["codex"]["begin"])
-print(manifest["managed_blocks"]["codex"]["end"])
 print(manifest["skill"]["name"])
-print(manifest["mcp"]["name"])
-print("[mcp.env_keys]")
-for key in manifest["mcp"]["env_keys"]:
+print("[runtime.env_keys]")
+for key in manifest["runtime"]["env_keys"]:
     print(key)
 ' "$INSTALLER_MANIFEST_FILE")
 
   [ "${values[0]:-}" = "installer_manifest_values" ] || die "Invalid installer manifest payload from $INSTALLER_MANIFEST_FILE"
   MANAGED_BEGIN="${values[1]:-}"
   MANAGED_END="${values[2]:-}"
-  CODEX_MANAGED_BEGIN="${values[3]:-}"
-  CODEX_MANAGED_END="${values[4]:-}"
-  SKILL_NAME="${values[5]:-}"
-  MCP_NAME="${values[6]:-}"
+  SKILL_NAME="${values[3]:-}"
   local section=""
-  local loaded_mcp_env_keys=()
-  for value in "${values[@]:7}"; do
+  local loaded_runtime_env_keys=()
+  for value in "${values[@]:4}"; do
     case "$value" in
-      "[mcp.env_keys]")
+      "[runtime.env_keys]")
         section="$value"
         continue
         ;;
     esac
     case "$section" in
-      "[mcp.env_keys]") loaded_mcp_env_keys+=("$value") ;;
+      "[runtime.env_keys]") loaded_runtime_env_keys+=("$value") ;;
     esac
   done
-  if [ "${#loaded_mcp_env_keys[@]}" -gt 0 ]; then
-    MCP_ENV_KEYS=("${loaded_mcp_env_keys[@]}")
+  if [ "${#loaded_runtime_env_keys[@]}" -gt 0 ]; then
+    RUNTIME_ENV_KEYS=("${loaded_runtime_env_keys[@]}")
   fi
-  normalize_mcp_env_keys
+  normalize_runtime_env_keys
   derive_env_key_sets
 
   [ -n "$MANAGED_BEGIN" ] || die "installer manifest is missing managed_blocks.offline.begin"
   [ -n "$MANAGED_END" ] || die "installer manifest is missing managed_blocks.offline.end"
-  [ -n "$CODEX_MANAGED_BEGIN" ] || die "installer manifest is missing managed_blocks.codex.begin"
-  [ -n "$CODEX_MANAGED_END" ] || die "installer manifest is missing managed_blocks.codex.end"
   [ -n "$SKILL_NAME" ] || die "installer manifest is missing skill.name"
-  [ -n "$MCP_NAME" ] || die "installer manifest is missing mcp.name"
-  [ "${#MCP_ENV_KEYS[@]}" -gt 0 ] || die "installer manifest is missing mcp.env_keys"
-  [ "${#OFFLINE_ENV_KEYS[@]}" -gt 0 ] || die "installer manifest mcp.env_keys does not provide offline environment keys"
+  [ "${#RUNTIME_ENV_KEYS[@]}" -gt 0 ] || die "installer manifest is missing runtime.env_keys"
+  [ "${#OFFLINE_ENV_KEYS[@]}" -gt 0 ] || die "installer manifest runtime.env_keys does not provide offline environment keys"
 }
 
 usage() {
@@ -130,6 +119,8 @@ Usage:
 
 Options:
   --install-dir <path>    Install runtime files here. Default: ~/.local/share/paper-fetch-skill.
+  --python <interpreter>  Select a Python executable path or command name.
+                         Default on Linux: /usr/bin/python3; macOS: python3 on PATH.
   --preset=headless|headful
                             Select managed browser headless/headful runtime env. Default: headless.
   --user-config           Also merge the offline runtime block into the platform user config.
@@ -140,11 +131,12 @@ Options:
   --skip-smoke            Skip local command smoke checks after installation.
   --non-interactive       Skip optional configuration; prepare browsers without system installs or elevation.
   --skip-browser-prepare  Skip installer browser preparation; runtime remains on demand.
-  --uninstall             Remove user-level shell, skill, and MCP integration without deleting the install directory.
+  --uninstall             Remove user-level launcher, shell and skill integration without deleting the install directory.
   --purge                 Remove user-level integration and delete the install directory.
   -h, --help              Show this help.
 
 Environment:
+  PAPER_FETCH_OFFLINE_PYTHON_BIN Select Python unless --python is supplied.
   PAPER_FETCH_BROWSER_HEADLESS Set to false for a headful managed browser runtime.
 
 Browser preparation runs by default and may download browser components and fingerprint models.
@@ -152,10 +144,10 @@ Optional Ghostscript/libvips installs default to No.
 EOF
 }
 
-normalize_mcp_env_keys() {
+normalize_runtime_env_keys() {
   local key seen_headless=0
   local filtered=()
-  for key in "${MCP_ENV_KEYS[@]}"; do
+  for key in "${RUNTIME_ENV_KEYS[@]}"; do
     case "$key" in
       PLAYWRIGHT_BROWSERS_PATH)
         continue
@@ -169,15 +161,15 @@ normalize_mcp_env_keys() {
   if [ "$seen_headless" != "1" ]; then
     filtered+=(PAPER_FETCH_BROWSER_HEADLESS)
   fi
-  MCP_ENV_KEYS=("${filtered[@]}")
+  RUNTIME_ENV_KEYS=("${filtered[@]}")
 }
 
 derive_env_key_sets() {
   local key
-  SHELL_ENV_KEYS=("${MCP_ENV_KEYS[@]}")
-  ACTIVATE_ENV_KEYS=("${MCP_ENV_KEYS[@]}")
+  SHELL_ENV_KEYS=("${RUNTIME_ENV_KEYS[@]}")
+  ACTIVATE_ENV_KEYS=("${RUNTIME_ENV_KEYS[@]}")
   OFFLINE_ENV_KEYS=()
-  for key in "${MCP_ENV_KEYS[@]}"; do
+  for key in "${RUNTIME_ENV_KEYS[@]}"; do
     if [ "$key" != "PAPER_FETCH_ENV_FILE" ]; then
       OFFLINE_ENV_KEYS+=("$key")
     fi
@@ -206,6 +198,16 @@ normalize_path() {
 
 while (($#)); do
   case "$1" in
+    --python=*)
+      PYTHON_BIN="${1#*=}"
+      [ -n "$PYTHON_BIN" ] || die "--python requires an interpreter"
+      ;;
+    --python)
+      shift
+      [ "$#" -gt 0 ] && [ -n "$1" ] && [[ "$1" != --* ]] \
+        || die "--python requires an interpreter"
+      PYTHON_BIN="$1"
+      ;;
     --install-dir=*)
       INSTALL_ROOT="$(normalize_path "${1#*=}")"
       ;;
@@ -299,17 +301,6 @@ quote_env_value() {
   value="${value//\$/\\$}"
   value="${value//\`/\\\`}"
   printf '"%s"' "$value"
-}
-
-quote_toml_value() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\"/\\\"}"
-  printf '"%s"' "$value"
-}
-
-mcp_name_regex() {
-  printf '%s' "$MCP_NAME" | sed 's/[][\\.^$*+?{}|()]/\\&/g'
 }
 
 offline_manifest_value() {
@@ -490,11 +481,12 @@ PY
 }
 
 check_python() {
-  command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "python3 was not found on PATH."
+  command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "Python not found: $PYTHON_BIN. Use --python <interpreter>."
   require_file "$BUNDLE_ROOT/offline-manifest.json"
 
   local probe version implementation tag interpreter_arch soabi abi_flags gil_disabled
   local manifest_tag expected_soabi_prefix
+  log "Checking Python interpreter: $PYTHON_BIN (use --python <interpreter> to change)"
   probe="$("$PYTHON_BIN" -I -c '
 # PAPER_FETCH_INTERPRETER_PROBE
 import platform
@@ -520,20 +512,20 @@ print("|".join((version, implementation, tag, machine, soabi, abi_flags, gil_dis
   [ -n "$manifest_tag" ] || die "offline-manifest.json is missing target.python_tag."
 
   [ "$implementation" = "cpython" ] \
-    || die "Offline bundles require standard GIL CPython; detected $implementation $version."
+    || die "Offline bundles require standard GIL CPython; detected $implementation $version at $PYTHON_BIN. Use --python <matching-interpreter>."
   case "$tag" in
     cp311|cp312|cp313|cp314) ;;
-    *) die "Offline bundles require standard GIL CPython 3.11, 3.12, 3.13, or 3.14; detected $version ($tag)." ;;
+    *) die "Offline bundles require standard GIL CPython 3.11, 3.12, 3.13, or 3.14; detected $version ($tag) at $PYTHON_BIN. Use --python <matching-interpreter>." ;;
   esac
-  [ "$tag" = "$manifest_tag" ] || die "bundle requires CPython $manifest_tag; detected Python $version ($tag)."
+  [ "$tag" = "$manifest_tag" ] || die "bundle requires CPython $manifest_tag; detected Python $version ($tag) at $PYTHON_BIN. Use --python <matching-interpreter>."
   [ "$interpreter_arch" = "$HOST_ARCH" ] \
-    || die "bundle requires Python interpreter architecture $HOST_ARCH; detected $interpreter_arch Python $version."
+    || die "bundle requires Python interpreter architecture $HOST_ARCH; detected $interpreter_arch Python $version at $PYTHON_BIN. Use --python <matching-interpreter>."
   [ "$abi_flags" = "-" ] && [ "$gil_disabled" = "0" ] \
-    || die "Offline bundles require standard GIL CPython without debug or free-threaded ABI flags; detected SOABI ${soabi:-<empty>}."
+    || die "Offline bundles require standard GIL CPython without debug or free-threaded ABI flags; detected SOABI ${soabi:-<empty>} at $PYTHON_BIN. Use --python <matching-interpreter>."
   expected_soabi_prefix="cpython-${tag#cp}-"
   case "$soabi" in
     "$expected_soabi_prefix"*) ;;
-    *) die "Offline bundles require standard SOABI ${expected_soabi_prefix}*; detected ${soabi:-<empty>}." ;;
+    *) die "Offline bundles require standard SOABI ${expected_soabi_prefix}*; detected ${soabi:-<empty>} at $PYTHON_BIN. Use --python <matching-interpreter>." ;;
   esac
 }
 
@@ -690,12 +682,10 @@ check_bundle_assets() {
   require_file "$BUNDLE_ROOT/runtime/site-packages/paper_fetch/__init__.py"
   require_file "$BUNDLE_ROOT/runtime/paper-fetch-python"
   require_file "$BUNDLE_ROOT/bin/paper-fetch"
-  require_file "$BUNDLE_ROOT/bin/paper-fetch-mcp"
   require_file "$BUNDLE_ROOT/bin/paper-fetch-install-formula-tools"
   require_file "$BUNDLE_ROOT/bin/paper-fetch-install-image-tools"
   [ -x "$BUNDLE_ROOT/runtime/paper-fetch-python" ] || die "Bundled private Python launcher is not executable: $BUNDLE_ROOT/runtime/paper-fetch-python"
   [ -x "$BUNDLE_ROOT/bin/paper-fetch" ] || die "Bundled CLI wrapper is not executable: $BUNDLE_ROOT/bin/paper-fetch"
-  [ -x "$BUNDLE_ROOT/bin/paper-fetch-mcp" ] || die "Bundled MCP wrapper is not executable: $BUNDLE_ROOT/bin/paper-fetch-mcp"
   [ -x "$BUNDLE_ROOT/bin/paper-fetch-install-formula-tools" ] || die "Bundled formula installer wrapper is not executable: $BUNDLE_ROOT/bin/paper-fetch-install-formula-tools"
   [ -x "$BUNDLE_ROOT/bin/paper-fetch-install-image-tools" ] || die "Bundled image installer wrapper is not executable: $BUNDLE_ROOT/bin/paper-fetch-install-image-tools"
   require_file "$BUNDLE_ROOT/formula-tools/bin/texmath"
@@ -720,12 +710,12 @@ check_macos_quarantine() {
   fi
 }
 
-mcp_python_bin() {
+runtime_python_bin() {
   printf '%s\n' "$INSTALL_ROOT/runtime/paper-fetch-python"
 }
 
 mathml_node_bin() {
-  local bundled_node="$INSTALL_ROOT/runtime/site-packages/playwright/driver/node"
+  local bundled_node="$INSTALL_ROOT/runtime/node/bin/node"
   if [ -x "$bundled_node" ]; then
     printf '%s\n' "$bundled_node"
   else
@@ -750,13 +740,13 @@ installer_env_value() {
     PAPER_FETCH_DOWNLOAD_DIR) printf '%s\n' "$INSTALL_ROOT/downloads" ;;
     PAPER_FETCH_FORMULA_TOOLS_DIR) printf '%s\n' "$INSTALL_ROOT/formula-tools" ;;
     PAPER_FETCH_IMAGE_TOOLS_DIR) printf '%s\n' "$INSTALL_ROOT/image-tools" ;;
-    MATHML_TO_LATEX_NODE_BIN) mathml_node_bin ;;
+    MATHML_TO_LATEX_NODE_BIN|PLAYWRIGHT_NODEJS_PATH) mathml_node_bin ;;
     PAPER_FETCH_BROWSER_HEADLESS) browser_headless_value ;;
     *) die "Unknown installer env key: $key" ;;
   esac
 }
 
-mcp_env_value() {
+runtime_env_value() {
   installer_env_value "$1"
 }
 
@@ -882,157 +872,78 @@ write_shell_startup_file() {
   log "Updated shell startup file at $SHELL_STARTUP_TARGET"
 }
 
-write_codex_config_toml() {
-  [ -n "${HOME:-}" ] || die "HOME is required to update Codex MCP config."
-
-  local codex_home="$HOME/.codex"
-  local config_path="$codex_home/config.toml"
-  local tmp key mcp_table_re
-  tmp="$(mktemp)"
-  mcp_table_re="^[[:space:]]*[[]mcp_servers[.]$(mcp_name_regex)([.].*)?[]][[:space:]]*$"
-  mkdir -p "$codex_home"
-
-  if [ -f "$config_path" ]; then
-    awk -v begin="$CODEX_MANAGED_BEGIN" -v end="$CODEX_MANAGED_END" -v old_begin="$MANAGED_BEGIN" -v old_end="$MANAGED_END" -v mcp_table_re="$mcp_table_re" '
-      $0 == begin || $0 == old_begin { skip_block = 1; next }
-      $0 == end || $0 == old_end { skip_block = 0; next }
-      skip_block { next }
-      $0 ~ mcp_table_re { skip_table = 1; next }
-      skip_table && $0 ~ /^[[:space:]]*\[/ { skip_table = 0 }
-      !skip_table { print }
-    ' "$config_path" > "$tmp"
-  else
-    : > "$tmp"
-  fi
-
-  {
-    printf '\n%s\n' "$CODEX_MANAGED_BEGIN"
-    printf '[mcp_servers.%s]\n' "$MCP_NAME"
-    printf 'command = %s\n' "$(quote_toml_value "$(mcp_python_bin)")"
-    printf 'args = ["-X", "utf8", "-m", "paper_fetch.mcp.server"]\n'
-    printf '\n[mcp_servers.%s.env]\n' "$MCP_NAME"
-    for key in "${MCP_ENV_KEYS[@]}"; do
-      printf '%s = %s\n' "$key" "$(quote_toml_value "$(mcp_env_value "$key")")"
-    done
-    printf '%s\n' "$CODEX_MANAGED_END"
-  } >> "$tmp"
-
-  mv "$tmp" "$config_path"
-  log "Updated Codex MCP config at $config_path"
+user_launcher_is_owned() {
+  local target="$1"
+  [ ! -L "$target" ] && [ -f "$target" ] || return 1
+  LC_ALL=C awk -v begin="$MANAGED_BEGIN" -v end="$MANAGED_END" '
+    function quoted_path(value) {
+      return value ~ /^"\/([^"\\$`[:cntrl:]]|\\["\\$`])*"$/
+    }
+    BEGIN {
+      env_prefix = ": \"${PAPER_FETCH_ENV_FILE:="
+      env_suffix = "}\""
+      exec_suffix = " \"$@\""
+      exec_line = 4
+    }
+    NR == 1 && $0 != "#!/usr/bin/env bash" { exit 1 }
+    NR == 2 && $0 != begin { exit 1 }
+    NR == 3 && $0 != "# paper-fetch-user-launcher-v1" { exit 1 }
+    NR == 4 && index($0, env_prefix) == 1 {
+      if (substr($0, length($0) - length(env_suffix) + 1) != env_suffix ||
+          !quoted_path(substr($0, length(env_prefix) + 1, length($0) - length(env_prefix) - length(env_suffix)))) exit 1
+      exec_line = 6
+      next
+    }
+    NR == 5 && exec_line == 6 && $0 != "export PAPER_FETCH_ENV_FILE" { exit 1 }
+    NR == exec_line {
+      if (index($0, "exec ") != 1 ||
+          substr($0, length($0) - length(exec_suffix) + 1) != exec_suffix) exit 1
+      path = substr($0, 6, length($0) - 5 - length(exec_suffix))
+      if (!quoted_path(path) || path !~ /\/bin\/paper-fetch"$/) exit 1
+    }
+    NR == exec_line + 1 && $0 != end { exit 1 }
+    END { if (NR != exec_line + 1) exit 1 }
+  ' "$target"
 }
 
-register_codex_mcp() {
-  local codex_bin key
-  codex_bin="$(command -v codex || true)"
+install_user_launcher() (
+  [ -n "${HOME:-}" ] || die "HOME is required to install the user launcher."
 
-  if [ -n "$codex_bin" ]; then
-    log "Registering Codex MCP server '$MCP_NAME' with Codex CLI"
-    "$codex_bin" mcp remove "$MCP_NAME" >/dev/null 2>&1 || true
-
-    local args=(mcp add)
-    for key in "${MCP_ENV_KEYS[@]}"; do
-      args+=(--env "$key=$(mcp_env_value "$key")")
-    done
-    args+=("$MCP_NAME" -- "$(mcp_python_bin)" -X utf8 -m paper_fetch.mcp.server)
-
-    if "$codex_bin" "${args[@]}"; then
-      return
+  local user_local="$HOME/.local"
+  local user_bin="$user_local/bin"
+  local target="$user_bin/paper-fetch"
+  local dir tmp
+  for dir in "$user_local" "$user_bin"; do
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+      warn "Skipping $target because $dir is a symbolic link or is not a directory."
+      return 0
     fi
-    warn "Codex CLI MCP registration failed; falling back to $HOME/.codex/config.toml"
-  fi
-
-  write_codex_config_toml
-}
-
-register_claude_mcp() {
-  local claude_bin key
-  claude_bin="$(command -v claude || true)"
-
-  if [ -z "$claude_bin" ]; then
-    log "Claude CLI not found; installed the skill and skipped Claude MCP registration"
-    return
-  fi
-
-  log "Registering Claude MCP server '$MCP_NAME' with Claude CLI"
-  "$claude_bin" mcp remove -s user "$MCP_NAME" >/dev/null 2>&1 || true
-
-  local args=(mcp add -s user)
-  for key in "${MCP_ENV_KEYS[@]}"; do
-    args+=(-e "$key=$(mcp_env_value "$key")")
   done
-  args+=(-- "$MCP_NAME" "$(mcp_python_bin)" -X utf8 -m paper_fetch.mcp.server)
-
-  if ! "$claude_bin" "${args[@]}"; then
-    warn "Claude MCP registration failed and was skipped."
+  if [ -L "$target" ]; then
+    warn "Skipping $target because symbolic links are not overwritten."
+    return 0
   fi
-}
-
-resolve_json_python() {
-  if [ -x "$(mcp_python_bin)" ]; then
-    mcp_python_bin
-  elif command -v python3 >/dev/null 2>&1; then
-    command -v python3
-  else
-    printf '\n'
+  if [ -e "$target" ] && ! user_launcher_is_owned "$target"; then
+    warn "Skipping $target because an unowned file already exists."
+    return 0
   fi
-}
 
-register_antigravity_mcp() {
-  [ -n "${HOME:-}" ] || die "HOME is required to install the Antigravity MCP config."
-
-  local config_path key
-  config_path="$(antigravity_home)/mcp_config.json"
-  mkdir -p "$(dirname "$config_path")"
-
-  local env_pairs=()
-  for key in "${MCP_ENV_KEYS[@]}"; do
-    env_pairs+=("$key=$(mcp_env_value "$key")")
-  done
-
-  log "Registering Antigravity MCP server '$MCP_NAME' in $config_path"
-  PF_CONFIG_PATH="$config_path" \
-  PF_MCP_NAME="$MCP_NAME" \
-  PF_PYTHON_BIN="$(mcp_python_bin)" \
-  PF_ENV_PAIRS="$(printf '%s\n' "${env_pairs[@]}")" \
-  "$(mcp_python_bin)" -X utf8 - <<'PY'
-import json
-import os
-from pathlib import Path
-
-path = Path(os.environ["PF_CONFIG_PATH"])
-name = os.environ["PF_MCP_NAME"]
-
-data = {}
-if path.exists():
-    try:
-        data = json.loads(path.read_text(encoding="utf-8") or "{}")
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"Existing {path} is not valid JSON: {exc}")
-if not isinstance(data, dict):
-    raise SystemExit(f"Existing {path} must contain a JSON object")
-
-servers = data.setdefault("mcpServers", {})
-if not isinstance(servers, dict):
-    raise SystemExit(f"'mcpServers' in {path} must be a JSON object")
-
-env = {}
-for line in os.environ.get("PF_ENV_PAIRS", "").splitlines():
-    if not line:
-        continue
-    key, _, value = line.partition("=")
-    env[key] = value
-
-entry = {
-    "command": os.environ["PF_PYTHON_BIN"],
-    "args": ["-X", "utf8", "-m", "paper_fetch.mcp.server"],
-}
-if env:
-    entry["env"] = env
-
-servers[name] = entry
-path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-PY
-}
+  mkdir -p "$user_bin"
+  tmp="$(mktemp "$user_bin/.paper-fetch.XXXXXX")"
+  trap 'rm -f -- "$tmp"' EXIT
+  {
+    printf '%s\n' '#!/usr/bin/env bash' "$MANAGED_BEGIN" '# paper-fetch-user-launcher-v1'
+    if [ "$REUSE_ENV_FILE" = "1" ]; then
+      printf ': "${PAPER_FETCH_ENV_FILE:=%s}"\n' "$(quote_env_value "$OFFLINE_ENV_FILE")"
+      printf '%s\n' 'export PAPER_FETCH_ENV_FILE'
+    fi
+    printf 'exec %s "$@"\n' "$(quote_env_value "$INSTALL_ROOT/bin/paper-fetch")"
+    printf '%s\n' "$MANAGED_END"
+  } > "$tmp"
+  chmod 0755 "$tmp"
+  mv -f -- "$tmp" "$target"
+  log "Installed user launcher at $target"
+)
 
 remove_managed_block_from_file() {
   local target="$1"
@@ -1091,103 +1002,26 @@ remove_installed_skills() {
   antigravity_skill="$(antigravity_home)/skills/$SKILL_NAME"
 
   rm -rf "$codex_skill" "$claude_skill" "$antigravity_skill"
-  rm -rf "$HOME/.codex/skills/$SKILL_NAME"
   log "Removed Codex skill at $codex_skill"
   log "Removed Claude Code skill at $claude_skill"
   log "Removed Antigravity skill at $antigravity_skill"
 }
 
-remove_codex_config_toml() {
+remove_user_launcher() {
   [ -n "${HOME:-}" ] || die "HOME is required for --uninstall."
 
-  local config_path="$HOME/.codex/config.toml"
-  local tmp mode mcp_table_re
-  [ -f "$config_path" ] || return 0
-
-  tmp="$(mktemp)"
-  mode="$(file_mode "$config_path")"
-  mcp_table_re="^[[:space:]]*[[]mcp_servers[.]$(mcp_name_regex)([.].*)?[]][[:space:]]*$"
-  awk -v begin="$CODEX_MANAGED_BEGIN" -v end="$CODEX_MANAGED_END" -v old_begin="$MANAGED_BEGIN" -v old_end="$MANAGED_END" -v mcp_table_re="$mcp_table_re" '
-    $0 == begin || $0 == old_begin { skip_block = 1; next }
-    $0 == end || $0 == old_end { skip_block = 0; next }
-    skip_block { next }
-    $0 ~ mcp_table_re { skip_table = 1; next }
-    skip_table && $0 ~ /^[[:space:]]*\[/ { skip_table = 0 }
-    !skip_table { print }
-  ' "$config_path" > "$tmp"
-
-  mv "$tmp" "$config_path"
-  if [ -n "$mode" ]; then
-    chmod "$mode" "$config_path"
-  fi
-  log "Removed Codex MCP config from $config_path"
-}
-
-unregister_codex_mcp() {
-  local codex_bin
-  codex_bin="$(command -v codex || true)"
-  if [ -n "$codex_bin" ]; then
-    log "Removing Codex MCP server '$MCP_NAME' with Codex CLI"
-    "$codex_bin" mcp remove "$MCP_NAME" >/dev/null 2>&1 || true
-  fi
-  remove_codex_config_toml
-}
-
-unregister_claude_mcp() {
-  local claude_bin
-  claude_bin="$(command -v claude || true)"
-  if [ -n "$claude_bin" ]; then
-    log "Removing Claude MCP server '$MCP_NAME' with Claude CLI"
-    "$claude_bin" mcp remove -s user "$MCP_NAME" >/dev/null 2>&1 || true
-  else
-    log "Claude CLI not found; skipped Claude MCP removal"
-  fi
-}
-
-unregister_antigravity_mcp() {
-  [ -n "${HOME:-}" ] || die "HOME is required for --uninstall."
-
-  local config_path json_python
-  config_path="$(antigravity_home)/mcp_config.json"
-  [ -f "$config_path" ] || return 0
-
-  json_python="$(resolve_json_python)"
-  if [ -z "$json_python" ]; then
-    warn "No python available to edit $config_path; left Antigravity MCP entry in place."
-    return 0
-  fi
-
-  PF_CONFIG_PATH="$config_path" \
-  PF_MCP_NAME="$MCP_NAME" \
-  "$json_python" -X utf8 - <<'PY'
-import json
-import os
-from pathlib import Path
-
-path = Path(os.environ["PF_CONFIG_PATH"])
-name = os.environ["PF_MCP_NAME"]
-try:
-    data = json.loads(path.read_text(encoding="utf-8") or "{}")
-except json.JSONDecodeError:
-    raise SystemExit(0)
-if not isinstance(data, dict):
-    raise SystemExit(0)
-
-servers = data.get("mcpServers")
-if isinstance(servers, dict):
-    servers.pop(name, None)
-path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-PY
-  log "Removed Antigravity MCP server '$MCP_NAME' from $config_path"
+  local target="$HOME/.local/bin/paper-fetch"
+  [ ! -L "$HOME/.local" ] && [ ! -L "$HOME/.local/bin" ] || return 0
+  user_launcher_is_owned "$target" || return 0
+  rm -f -- "$target"
+  log "Removed user launcher at $target"
 }
 
 uninstall_user_integrations() {
   remove_installed_skills
   remove_shell_startup_blocks
   remove_user_config_blocks
-  unregister_codex_mcp
-  unregister_claude_mcp
-  unregister_antigravity_mcp
+  remove_user_launcher
 
   echo
   echo "Offline user-level integration removed."
@@ -1339,7 +1173,7 @@ paper_fetch_export_default() {
       export PAPER_FETCH_ENV_FILE="\$value"
       return 0
       ;;
-    PAPER_FETCH_DOWNLOAD_DIR|PAPER_FETCH_FORMULA_TOOLS_DIR|PAPER_FETCH_IMAGE_TOOLS_DIR|MATHML_TO_LATEX_NODE_BIN)
+    PAPER_FETCH_DOWNLOAD_DIR|PAPER_FETCH_FORMULA_TOOLS_DIR|PAPER_FETCH_IMAGE_TOOLS_DIR|MATHML_TO_LATEX_NODE_BIN|PLAYWRIGHT_NODEJS_PATH)
       if [ "\$PAPER_FETCH_REUSE_ENV_FILE" = "1" ]; then
         export "\$key=\$value"
         return 0
@@ -1360,6 +1194,9 @@ paper_fetch_export_default() {
     MATHML_TO_LATEX_NODE_BIN)
       [ -n "\${MATHML_TO_LATEX_NODE_BIN:-}" ] || export MATHML_TO_LATEX_NODE_BIN="\$value"
       ;;
+    PLAYWRIGHT_NODEJS_PATH)
+      [ -n "\${PLAYWRIGHT_NODEJS_PATH:-}" ] || export PLAYWRIGHT_NODEJS_PATH="\$value"
+      ;;
     PAPER_FETCH_BROWSER_HEADLESS)
       [ -n "\${PAPER_FETCH_BROWSER_HEADLESS:-}" ] || export PAPER_FETCH_BROWSER_HEADLESS="\$value"
       ;;
@@ -1379,9 +1216,9 @@ paper_fetch_default_value() {
     PAPER_FETCH_DOWNLOAD_DIR) printf '%s\\n' "\$INSTALL_ROOT/downloads" ;;
     PAPER_FETCH_FORMULA_TOOLS_DIR) printf '%s\\n' "\$INSTALL_ROOT/formula-tools" ;;
     PAPER_FETCH_IMAGE_TOOLS_DIR) printf '%s\\n' "\$INSTALL_ROOT/image-tools" ;;
-    MATHML_TO_LATEX_NODE_BIN)
-      if [ -x "\$INSTALL_ROOT/runtime/site-packages/playwright/driver/node" ]; then
-        printf '%s\\n' "\$INSTALL_ROOT/runtime/site-packages/playwright/driver/node"
+    MATHML_TO_LATEX_NODE_BIN|PLAYWRIGHT_NODEJS_PATH)
+      if [ -x "\$INSTALL_ROOT/runtime/node/bin/node" ]; then
+        printf '%s\\n' "\$INSTALL_ROOT/runtime/node/bin/node"
       else
         command -v node 2>/dev/null || printf 'node\\n'
       fi
@@ -1414,8 +1251,8 @@ EOF
 
 check_browser_runtime_package() {
   local runtime_python
-  runtime_python="$(mcp_python_bin)"
-  "$runtime_python" -c 'import camoufox; import playwright; import pymupdf; from paper_fetch.providers.browser_runtime.camoufox_manager import CamoufoxBrowserManager; assert hasattr(camoufox, "Camoufox"); assert CamoufoxBrowserManager is not None'
+  runtime_python="$(runtime_python_bin)"
+  "$runtime_python" -c 'import playwright; import pymupdf; from paper_fetch.providers.browser_runtime.byparr_engine import verify_package_installation; verify_package_installation()'
 }
 
 run_smoke_checks() {
@@ -1436,23 +1273,23 @@ run_smoke_checks() {
     "$INSTALL_ROOT/image-tools/bin/vips" --version >/dev/null
   fi
   check_browser_runtime_package
-  for key in "${MCP_ENV_KEYS[@]}"; do
-    env_args+=("$key=$(mcp_env_value "$key")")
+  for key in "${RUNTIME_ENV_KEYS[@]}"; do
+    env_args+=("$key=$(runtime_env_value "$key")")
   done
-  env "${env_args[@]}" "$(mcp_python_bin)" -c 'from paper_fetch.mcp.fetch_tool import provider_status_payload; payload = provider_status_payload(); assert "providers" in payload'
+  env "${env_args[@]}" "$(runtime_python_bin)" -c 'from paper_fetch.diagnostics import provider_status_payload; payload = provider_status_payload(); assert "providers" in payload'
 }
 
 prepare_browsers() {
   rm -f "$INSTALL_ROOT/browser-setup-results.txt"
   [ "$SKIP_BROWSER_PREPARE" = "0" ] || return 0
-  local args=(--install-root "$INSTALL_ROOT" --env-file "$OFFLINE_ENV_FILE" --prepare-browsers all
+  local args=(--install-root "$INSTALL_ROOT" --env-file "$OFFLINE_ENV_FILE" --prepare-browsers
     --result "$INSTALL_ROOT/browser-setup-results.txt")
   if [ "$NON_INTERACTIVE" = "1" ]; then args+=(--non-interactive); fi
   if [ "$REUSE_ENV_FILE" = "1" ]; then args+=(--reuse-env-file); fi
   log "Core installation complete; preparing supported browsers (may use the network)"
   BROWSER_PREPARATION_STATE="not ready"
   trap ':' INT
-  if "$(mcp_python_bin)" -m paper_fetch.offline_setup "${args[@]}"; then
+  if "$(runtime_python_bin)" -m paper_fetch.offline_setup "${args[@]}"; then
     if [ -f "$INSTALL_ROOT/browser-setup-results.txt" ] \
       && grep -qx 'Browser preparation: ready' "$INSTALL_ROOT/browser-setup-results.txt"; then
       BROWSER_PREPARATION_STATE="ready"
@@ -1467,7 +1304,7 @@ prepare_browsers() {
         echo "Browser preparation: not ready"
         echo "Preparation did not complete; core installation is preserved."
         printf 'Retry: '
-        printf '%q ' "$(mcp_python_bin)" -m paper_fetch.offline_setup --install-root "$INSTALL_ROOT" --env-file "$OFFLINE_ENV_FILE" --prepare-browsers all
+        printf '%q ' "$(runtime_python_bin)" -m paper_fetch.offline_setup --install-root "$INSTALL_ROOT" --env-file "$OFFLINE_ENV_FILE" --prepare-browsers
         printf '\n'
       } > "$INSTALL_ROOT/browser-setup-results.txt"
     fi
@@ -1484,7 +1321,7 @@ browser_preparation_summary() {
     "skipped") printf 'Prepare manually: ' ;;
     *) return 0 ;;
   esac
-  printf '%q ' "$(mcp_python_bin)" -m paper_fetch.offline_setup --install-root "$INSTALL_ROOT" --env-file "$OFFLINE_ENV_FILE" --prepare-browsers all
+  printf '%q ' "$(runtime_python_bin)" -m paper_fetch.offline_setup --install-root "$INSTALL_ROOT" --env-file "$OFFLINE_ENV_FILE" --prepare-browsers
   printf '\n'
 }
 
@@ -1503,7 +1340,7 @@ run_optional_configuration() {
   fi
   # A child cancellation must not terminate the successful core installation.
   trap ':' INT
-  "$(mcp_python_bin)" -m paper_fetch.offline_setup "${args[@]}" \
+  "$(runtime_python_bin)" -m paper_fetch.offline_setup "${args[@]}" \
     || warn "Optional configuration cancelled or failed; core installation remains complete."
   trap - INT
 }
@@ -1590,6 +1427,19 @@ install_runtime_payload() (
     "$INSTALL_ROOT" "$INSTALL_ROOT/skills/$SKILL_NAME" "installed runtime"
   run_smoke_checks
 
+  local default_env_file="$INSTALL_ROOT/runtime/default-env-file"
+  if [ "$REUSE_ENV_FILE" = "1" ]; then
+    (
+      local tmp
+      tmp="$(mktemp "$INSTALL_ROOT/runtime/.default-env-file.XXXXXX")"
+      trap 'rm -f -- "$tmp"' EXIT
+      printf '%s\n' "$OFFLINE_ENV_FILE" > "$tmp"
+      mv -f -- "$tmp" "$default_env_file"
+    )
+  else
+    rm -f -- "$default_env_file"
+  fi
+
   # Commit only after required validation and enabled smoke checks succeed.
   # Source/build leftovers are removed only on a successful replacement.
   if [ -n "$transaction_root" ]; then
@@ -1598,8 +1448,29 @@ install_runtime_payload() (
   fi
 )
 
+select_python() {
+  if [ -z "$PYTHON_BIN" ]; then
+    case "$(uname -s)" in
+      Linux) PYTHON_BIN="/usr/bin/python3" ;;
+      *) PYTHON_BIN="python3" ;;
+    esac
+  fi
+  case "$PYTHON_BIN" in
+    */*) PYTHON_BIN="$(normalize_path "$PYTHON_BIN")" ;;
+  esac
+  local resolved_python
+  if ! resolved_python="$(command -v "$PYTHON_BIN")" || [ ! -f "$resolved_python" ] || [ ! -x "$resolved_python" ]; then
+    [ "$UNINSTALL" = "1" ] && return 0
+    die "Python executable not found or not executable: $PYTHON_BIN. Use --python <interpreter>."
+  fi
+  PYTHON_BIN="$(normalize_path "$resolved_python")"
+  # The launcher also reads this variable: keep CLI precedence in child processes.
+  export PAPER_FETCH_OFFLINE_PYTHON_BIN="$PYTHON_BIN"
+}
+
 main() {
   local config_env_file
+  select_python
   load_installer_manifest
 
   if [ "$UNINSTALL" = "1" ]; then
@@ -1653,12 +1524,8 @@ main() {
     "$INSTALL_ROOT" \
     "$(antigravity_home)/skills/$SKILL_NAME" \
     "Antigravity post-install"
-  # Remove the previous Codex discovery entry only after all new bundles verify.
-  rm -rf "$HOME/.codex/skills/$SKILL_NAME"
   write_shell_startup_file
-  register_codex_mcp
-  register_claude_mcp
-  register_antigravity_mcp
+  install_user_launcher
 
   prepare_browsers
   run_optional_configuration
@@ -1667,16 +1534,17 @@ main() {
   echo "Offline installation complete."
   echo "Shell startup file updated: $SHELL_STARTUP_TARGET"
   echo "Install directory: $INSTALL_ROOT"
+  echo "Python interpreter: $PYTHON_BIN"
   echo "Open a new shell, or activate the current one with: source $INSTALL_ROOT/activate-offline.sh"
   if [ "$HOST_PLATFORM" = "linux" ]; then
-    echo "Default browser backend: Byparr + managed Camoufox for all browser providers (headless: $(browser_headless_value))"
+    echo "Default browser backend: Byparr + platform engine for all browser providers (headless: $(browser_headless_value))"
   else
-    echo "Default browser backend: Camoufox (headless: $(browser_headless_value))"
+    echo "Default browser backend: Byparr + platform engine (headless: $(browser_headless_value))"
   fi
   browser_preparation_summary
   echo "Browser preparation runs by default and may download browser components and fingerprint models."
   echo "--skip-browser-prepare skips installation preparation only; runtime automatic preparation remains enabled."
-  echo "Restart Codex, Claude Code, and the Antigravity CLI so they rescan skills and MCP registration."
+  echo "Restart Codex, Claude Code, and the Antigravity CLI so they rescan skills."
   echo "Elsevier setup: request a key at https://dev.elsevier.com/, then add ELSEVIER_API_KEY=\"...\" to $OFFLINE_ENV_FILE before fetching Elsevier papers."
 }
 

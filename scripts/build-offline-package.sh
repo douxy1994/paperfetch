@@ -10,7 +10,7 @@ PACKAGE_NAME=""
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 INSTALLER_MANIFEST_FILE="$REPO_DIR/installer/manifest.json"
 MACOS_MINIMUM_OS_VERSION="15.0"
-CAMOUFOX_PYTHON_PACKAGE_VERSION=""
+BROWSER_PACKAGE_VERSIONS=""
 STAGING_OWNERSHIP_MARKER_NAME=".paper-fetch-offline-staging-owner"
 STAGING_OWNERSHIP_MARKER_MAGIC="paper-fetch-offline-staging-v1"
 
@@ -315,44 +315,14 @@ build_project_runtime() {
     --only-binary=:all: \
     "${wheels[0]}[full]"
 
+  BROWSER_ENGINE="$(PYTHONPATH="$REPO_DIR/src" "$PYTHON_BIN" -c 'from paper_fetch.browser_runtime_policy import engine_name; print(engine_name())')"
+  local browser_package="camoufox"
+  [ "$BROWSER_ENGINE" != "invisible" ] || browser_package="invisible_playwright"
   shopt -s nullglob
-  local camoufox_wheels=("$wheelhouse"/camoufox-*.whl)
+  local browser_wheels=("$wheelhouse"/"$browser_package"-*.whl)
   shopt -u nullglob
-  [ "${#camoufox_wheels[@]}" -eq 1 ] \
-    || die "Expected one Camoufox dependency wheel, found ${#camoufox_wheels[@]}."
-
-  CAMOUFOX_PYTHON_PACKAGE_VERSION="$(
-    "$PYTHON_BIN" - "${camoufox_wheels[0]}" <<'PY'
-from __future__ import annotations
-
-from email.parser import BytesParser
-from pathlib import Path
-import sys
-from zipfile import ZipFile
-
-wheel = Path(sys.argv[1])
-with ZipFile(wheel) as archive:
-    candidates = []
-    for name in archive.namelist():
-        if not name.endswith(".dist-info/METADATA"):
-            continue
-        metadata = BytesParser().parsebytes(archive.read(name))
-        if str(metadata.get("Name") or "").casefold() == "camoufox":
-            candidates.append(str(metadata.get("Version") or ""))
-
-if len(candidates) != 1:
-    raise SystemExit(
-        "Camoufox wheel must contain exactly one Camoufox distribution; "
-        f"found {len(candidates)} in {wheel.name}"
-    )
-resolved_version = candidates[0].strip()
-if not resolved_version:
-    raise SystemExit(
-        f"Camoufox dependency wheel has no version in {wheel.name}"
-    )
-print(resolved_version)
-PY
-  )" || die "Could not resolve the Camoufox package version from its wheel metadata."
+  [ "${#browser_wheels[@]}" -eq 1 ] \
+    || die "Expected one $browser_package dependency wheel, found ${#browser_wheels[@]}."
 
   log "Installing project runtime into package"
   PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
@@ -363,37 +333,13 @@ PY
     --only-binary=:all: \
     "${wheels[0]}[full]"
 
-  "$PYTHON_BIN" - "$site_packages" "$CAMOUFOX_PYTHON_PACKAGE_VERSION" <<'PY'
-from __future__ import annotations
-
-from importlib.metadata import distributions
-from pathlib import Path
-import sys
-
-site_packages = Path(sys.argv[1])
-expected_version = sys.argv[2]
-matches = [
-    distribution
-    for distribution in distributions(path=[str(site_packages)])
-    if str(distribution.metadata.get("Name") or "").casefold() == "camoufox"
-]
-if len(matches) != 1:
-    raise SystemExit(
-        "Installed runtime must contain exactly one Camoufox distribution; "
-        f"found {len(matches)}"
-    )
-if matches[0].version != expected_version:
-    raise SystemExit(
-        f"Installed Camoufox runtime must match resolved wheel version {expected_version}; "
-        f"found {matches[0].version or '<missing>'}"
-    )
-PY
+  BROWSER_PACKAGE_VERSIONS="$(PYTHONPATH="$site_packages" "$PYTHON_BIN" -c 'import json, sys; from paper_fetch.providers.browser_runtime.byparr_engine import engine_package_versions; print(json.dumps(engine_package_versions(sys.argv[1])))' "$site_packages")"
 
   log "Precompiling Python runtime bytecode"
   "$PYTHON_BIN" -m compileall -q "$site_packages"
 
   PYTHONPATH="$site_packages${PYTHONPATH:+:$PYTHONPATH}" \
-    "$PYTHON_BIN" -X utf8 -c 'import camoufox; import playwright; import pymupdf; import paper_fetch; import paper_fetch.mcp.server; from paper_fetch.providers.browser_runtime.camoufox_manager import CamoufoxBrowserManager; assert hasattr(camoufox, "Camoufox"); assert CamoufoxBrowserManager is not None'
+    "$PYTHON_BIN" -X utf8 -c 'import playwright; import pymupdf; import paper_fetch.cli; from paper_fetch.providers.browser_runtime.byparr_engine import verify_package_installation; verify_package_installation()'
 
   staging_is_owned "$staging" "$package_name" \
     || die "Offline staging ownership changed during runtime assembly: $staging"
@@ -438,14 +384,25 @@ sign_macos_playwright_node() {
     || die "Bundled Playwright Node runtime failed code-signature verification."
 }
 
+sign_macos_node_runtime() {
+  local staging="$1"
+  local target_platform="$2"
+  local node="$staging/runtime/node/bin/node"
+  [ "$target_platform" = "macos" ] || return 0
+  verify_macos_arm64_binary "$node" "Bundled Node runtime"
+  codesign --force --sign - --timestamp=none "$node"
+  codesign --verify --strict "$node" \
+    || die "Bundled Node runtime failed code-signature verification."
+}
+
 bundle_formula_tools() {
   local staging="$1"
   local formula_tools="$staging/formula-tools"
   local node_bin npm_bin texmath_bin texmath_version version_output latex_output
   log "Bundling formula tools"
-  node_bin="$(command -v node || true)"
+  node_bin="$staging/runtime/node/bin/node"
   npm_bin="$(command -v npm || true)"
-  [ -n "$node_bin" ] || die "Bundling formula tools requires Node.js."
+  [ -x "$node_bin" ] || die "Bundled Node.js is missing."
   [ -n "$npm_bin" ] || die "Bundling formula tools requires npm."
 
   PYTHONPATH="$staging/runtime/site-packages${PYTHONPATH:+:$PYTHONPATH}" \
@@ -496,7 +453,7 @@ from paper_fetch.formula.install import stage_bundled_node_workspace
 
 stage_bundled_node_workspace(Path(sys.argv[1]))
 PY
-  "$npm_bin" ci --omit=dev --silent --prefix "$formula_tools"
+  PATH="$(dirname "$node_bin"):$PATH" "$npm_bin" ci --omit=dev --silent --prefix "$formula_tools"
   # Runtime code imports the packages directly; npm's .bin launchers are unused
   # symlinks and are excluded so the offline payload remains regular-files-only.
   rm -rf "$formula_tools/node_modules/.bin"
@@ -616,8 +573,13 @@ if [ -n "${PAPER_FETCH_OFFLINE_PYTHON_BIN:-}" ]; then
 elif [ -f "$INSTALL_ROOT/runtime/python-bin" ]; then
   IFS= read -r PYTHON_BIN < "$INSTALL_ROOT/runtime/python-bin"
 else
-  PYTHON_BIN="python3"
+  case "$(uname -s)" in
+    Linux) PYTHON_BIN="/usr/bin/python3" ;;
+    *) PYTHON_BIN="python3" ;;
+  esac
 fi
+export MATHML_TO_LATEX_NODE_BIN="${MATHML_TO_LATEX_NODE_BIN:-$INSTALL_ROOT/runtime/node/bin/node}"
+export PLAYWRIGHT_NODEJS_PATH="${PLAYWRIGHT_NODEJS_PATH:-$INSTALL_ROOT/runtime/node/bin/node}"
 export PYTHONPATH="$INSTALL_ROOT/runtime/site-packages${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUTF8="${PYTHONUTF8:-1}"
 export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8}"
@@ -629,21 +591,15 @@ EOF
 set -euo pipefail
 
 INSTALL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$INSTALL_ROOT/bin:$INSTALL_ROOT/formula-tools/bin:$INSTALL_ROOT/image-tools/bin${PATH:+:$PATH}"
 if [ -z "${PAPER_FETCH_ENV_FILE:-}" ]; then
-  export PAPER_FETCH_ENV_FILE="$INSTALL_ROOT/offline.env"
+  default_env_file="$INSTALL_ROOT/runtime/default-env-file"
+  if [ -f "$default_env_file" ] && [ ! -L "$default_env_file" ]; then
+    IFS= read -r PAPER_FETCH_ENV_FILE < "$default_env_file" || true
+  fi
+  export PAPER_FETCH_ENV_FILE="${PAPER_FETCH_ENV_FILE:-$INSTALL_ROOT/offline.env}"
 fi
 exec "$INSTALL_ROOT/runtime/paper-fetch-python" -X utf8 -m paper_fetch.cli "$@"
-EOF
-
-  cat > "$bin/paper-fetch-mcp" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-INSTALL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [ -z "${PAPER_FETCH_ENV_FILE:-}" ]; then
-  export PAPER_FETCH_ENV_FILE="$INSTALL_ROOT/offline.env"
-fi
-exec "$INSTALL_ROOT/runtime/paper-fetch-python" -X utf8 -m paper_fetch.mcp.server "$@"
 EOF
 
   cat > "$bin/paper-fetch-install-formula-tools" <<'EOF'
@@ -665,7 +621,6 @@ EOF
   chmod +x \
     "$runtime/paper-fetch-python" \
     "$bin/paper-fetch" \
-    "$bin/paper-fetch-mcp" \
     "$bin/paper-fetch-install-formula-tools" \
     "$bin/paper-fetch-install-image-tools"
 }
@@ -685,22 +640,27 @@ write_offline_readme() {
 This package includes an installed Python runtime under `runtime/site-packages`, a private Python launcher at `runtime/paper-fetch-python`, command wrappers under `bin/`, formula tools, and image-tools configuration for optional conversion tools.
 The offline build does not bundle Ghostscript/libvips from the build host PATH; AMS EPS/TIFF source figure conversion falls back to webpage JPG/PNG candidates when those tools are unavailable.
 The `bin/` directory exposes paper-fetch commands only; it does not include a generic `python` wrapper.
-It does not redistribute the Camoufox browser binary for browser-backed providers.
+The package includes official Node.js under `runtime/node/`, with its license and source archive hashes; the version is pinned in `installer/manifest.json`.
+`MATHML_TO_LATEX_NODE_BIN` and `PLAYWRIGHT_NODEJS_PATH` default to `runtime/node/bin/node` for formula tools, Playwright and Byparr. Explicit environment overrides are preserved.
+The package includes Python dependencies, not a Python interpreter. Linux installation defaults to `/usr/bin/python3`; macOS defaults to `python3` on PATH.
+Pass `--python /path/to/python` (or `--python=/path/to/python`) to select an interpreter matching the package ABI. Command names are also accepted.
+Selection priority is `--python`, then `PAPER_FETCH_OFFLINE_PYTHON_BIN`, then the platform default. The selected absolute path is recorded in `runtime/python-bin` and reused by CLI.
+It does not redistribute browser engine binaries.
 After core smoke checks, browsers are prepared by default, including non-interactive installs.
 Use `--skip-browser-prepare` to skip preparation. System packages retain their existing permission rules.
 The optional wizard configures credentials and image tools. Failures preserve the core installation.
-Before moving fully offline, run `./runtime/paper-fetch-python -m paper_fetch.offline_setup --install-root . --prepare-browsers all`.
+Before moving fully offline, run `./runtime/paper-fetch-python -m paper_fetch.offline_setup --install-root . --prepare-browsers`.
 EOF
 
   printf '\n%s\n\n' "$install_line" >> "$staging/README.offline.md"
 
   cat >> "$staging/README.offline.md" <<'EOF'
-On Linux x64, PNAS and Elsevier browser routes use managed Camoufox and Byparr;
-other browser routes use Camoufox. macOS uses Camoufox and skips Elsevier browser routes.
-Linux x64 bundles pinned Byparr source and private Python dependencies under
-`runtime/browser-components/byparr/` on Linux and macOS.
-Preparation manages Camoufox binaries/fingerprint models shared with Byparr.
-Only successful online checks establish a 24-hour reuse window; failures/cancellation can retry.
+All browser routes use Byparr. Linux x64 uses InvisiblePlaywright; macOS uses Camoufox.
+Linux and macOS bundle pinned Byparr source and private Python dependencies under
+`runtime/browser-components/byparr/`.
+Preparation manages the selected platform engine; only Camoufox needs fingerprint models.
+Camoufox reuses successful update checks for 24 hours; failed/cancelled checks can retry.
+Invisible uses its pinned release seal and reuses valid local engine binaries.
 See `browser-setup-results.txt`, or rerun the shared preparation command above.
 Set `PAPER_FETCH_BROWSER_HEADLESS=false` only when running with a display-capable session.
 
@@ -784,7 +744,7 @@ write_manifest_and_checksums() {
   )"
 
   log "Writing manifest and checksums"
-  "$PYTHON_BIN" - "$staging" "$version" "$git_revision" "$target_platform" "$target_arch" "$python_tag" "$minimum_os_version" "$INSTALLER_MANIFEST_FILE" "$skill_bundle_json" "$CAMOUFOX_PYTHON_PACKAGE_VERSION" <<'PY'
+  "$PYTHON_BIN" - "$staging" "$version" "$git_revision" "$target_platform" "$target_arch" "$python_tag" "$minimum_os_version" "$INSTALLER_MANIFEST_FILE" "$skill_bundle_json" "$BROWSER_PACKAGE_VERSIONS" <<'PY'
 from __future__ import annotations
 
 from importlib.metadata import distributions
@@ -803,25 +763,23 @@ python_tag = sys.argv[6]
 minimum_os_version = sys.argv[7] or None
 installer_manifest = json.loads(Path(sys.argv[8]).read_text(encoding="utf-8"))
 skill_bundle = json.loads(sys.argv[9])
-resolved_camoufox_version = sys.argv[10]
+resolved_browser_versions = json.loads(sys.argv[10])
 site_packages = staging / "runtime" / "site-packages"
 installed_packages = sorted(path.name for path in site_packages.glob("*.dist-info"))
-camoufox_distributions = [
-    distribution
-    for distribution in distributions(path=[str(site_packages)])
-    if str(distribution.metadata.get("Name") or "").casefold() == "camoufox"
-]
-if len(camoufox_distributions) != 1:
-    raise SystemExit(
-        "Offline manifest requires exactly one installed Camoufox distribution; "
-        f"found {len(camoufox_distributions)}"
-    )
-camoufox_version = camoufox_distributions[0].version
-if camoufox_version != resolved_camoufox_version:
-    raise SystemExit(
-        f"Offline manifest requires resolved Camoufox {resolved_camoufox_version}; "
-        f"found {camoufox_version or '<missing>'}"
-    )
+installed = {str(d.metadata["Name"]).lower().replace("_", "-"): d.version
+             for d in distributions(path=[str(site_packages)])}
+if any(installed.get(name) != version for name, version in resolved_browser_versions.items()):
+    raise SystemExit("Offline manifest browser versions differ from installed packages")
+engine = "invisible" if target_platform in {"linux", "windows"} and target_arch == "x86_64" else "camoufox"
+package = "invisible-playwright" if engine == "invisible" else "camoufox"
+browser_component = {
+    "python_package": "runtime/site-packages",
+    "python_package_version": installed[package],
+    "playwright_version": installed["playwright"],
+    "browser_binary": "not_bundled",
+}
+if engine == "invisible":
+    browser_component["core_version"] = installed["invisible-core"]
 manifest_name_key = f"{target_platform}_manifest_name"
 
 payload = {
@@ -849,12 +807,9 @@ payload = {
         "installed_package_count": len(installed_packages),
         "installer_manifest": "installer/manifest.json",
         "formula_tools": "formula-tools",
+        "node_runtime": json.loads((staging / "runtime/node/node-runtime.json").read_text(encoding="utf-8")),
         "image_tools": "image-tools",
-        "camoufox": {
-            "python_package": "runtime/site-packages",
-            "python_package_version": camoufox_version,
-            "browser_binary": "not_bundled",
-        },
+        engine: browser_component,
     },
 }
 
@@ -1058,7 +1013,11 @@ main() {
     PYTHONPATH="$staging/runtime/site-packages" "$PYTHON_BIN" "$REPO_DIR/scripts/build_browser_components.py" \
       --destination "$staging/runtime/browser-components/byparr" >/dev/null
   fi
+  "$PYTHON_BIN" "$REPO_DIR/scripts/build_node_runtime.py" \
+    --staging "$staging" --target "${target_platform}_node_${target_arch}" \
+    --manifest "$INSTALLER_MANIFEST_FILE" --cache-dir "$BUILD_DIR/node-archives"
   sign_macos_playwright_node "$staging" "$target_platform"
+  sign_macos_node_runtime "$staging" "$target_platform"
   bundle_formula_tools "$staging"
   bundle_image_tools "$staging"
   write_cmd_wrappers "$staging"

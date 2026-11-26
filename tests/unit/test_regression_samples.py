@@ -1,7 +1,9 @@
 from __future__ import annotations
+
 import unittest
+from dataclasses import replace
+
 from paper_fetch import service as paper_fetch
-from paper_fetch.extraction.html.assets import extract_html_assets
 from paper_fetch.extraction.html._metadata import parse_html_metadata
 from paper_fetch.extraction.html._runtime import (
     clean_markdown,
@@ -9,6 +11,7 @@ from paper_fetch.extraction.html._runtime import (
     extract_html_abstract_blocks,
     extract_html_section_hints,
 )
+from paper_fetch.extraction.html.assets import extract_html_assets
 from paper_fetch.http import HttpTransport
 from paper_fetch.models import article_from_markdown
 from paper_fetch.providers import elsevier as elsevier_provider
@@ -21,12 +24,12 @@ from paper_fetch.providers.base import (
     ProviderContent,
     RawFulltextPayload,
 )
-from paper_fetch.tracing import trace_from_markers
+from paper_fetch.tracing import trace_event
+from tests.paths import FIXTURE_DIR
 from tests.provider_benchmark_samples import (
     iter_provider_benchmark_samples,
     provider_benchmark_sample,
 )
-from tests.paths import FIXTURE_DIR
 
 
 class ProviderStub:
@@ -250,20 +253,22 @@ class RegressionSampleTests(unittest.TestCase):
         )
         raw_payload = RawFulltextPayload(
             provider="wiley",
-            source_url=landing_url,
-            content_type="text/html",
-            body=html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=landing_url,
+                    content_type="text/html",
+                    body=html.encode("utf-8"),
+                    markdown_text=markdown,
+                    merged_metadata=dict(metadata),
+                    diagnostics={"extraction": info},
+                ),
                 source_url=landing_url,
                 content_type="text/html",
                 body=html.encode("utf-8"),
-                markdown_text=markdown,
-                merged_metadata=dict(metadata),
-                diagnostics={"extraction": info},
+                merged_metadata=metadata,
             ),
-            trace=trace_from_markers(["fulltext:wiley_html_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "wiley_html", "ok")],
         )
         return wiley_provider.WileyClient(HttpTransport(), {}).to_article_model(
             metadata, raw_payload
@@ -287,20 +292,22 @@ class RegressionSampleTests(unittest.TestCase):
         )
         raw_payload = RawFulltextPayload(
             provider="tandf",
-            source_url=landing_url,
-            content_type="text/html",
-            body=html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=landing_url,
+                    content_type="text/html",
+                    body=html.encode("utf-8"),
+                    markdown_text=markdown,
+                    merged_metadata=dict(metadata),
+                    diagnostics={"extraction": info},
+                ),
                 source_url=landing_url,
                 content_type="text/html",
                 body=html.encode("utf-8"),
-                markdown_text=markdown,
-                merged_metadata=dict(metadata),
-                diagnostics={"extraction": info},
+                merged_metadata=metadata,
             ),
-            trace=trace_from_markers(["fulltext:tandf_html_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "tandf_html", "ok")],
         )
         return client.to_article_model(metadata, raw_payload)
 
@@ -328,11 +335,14 @@ class RegressionSampleTests(unittest.TestCase):
         }
         raw_payload = RawFulltextPayload(
             provider="elsevier",
-            source_url=landing_url,
-            content_type="application/xml",
-            body=read_fixture_bytes(fixture_name),
-            trace=trace_from_markers(["fulltext:elsevier_xml_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "elsevier_xml", "ok")],
+            content=ProviderContent(
+                route_kind="raw",
+                source_url=landing_url,
+                content_type="application/xml",
+                body=read_fixture_bytes(fixture_name),
+                merged_metadata=metadata,
+            ),
         )
         return elsevier_provider.ElsevierClient(HttpTransport(), {}).to_article_model(
             metadata, raw_payload

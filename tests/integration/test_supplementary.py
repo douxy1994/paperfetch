@@ -1,16 +1,14 @@
 """CLI/MCP supplementary outputs with real HTTP, downloads and index files."""
 
-import asyncio
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 from paper_fetch import cli, service
-from paper_fetch.mcp.fetch_tool import fetch_paper_payload
-from paper_fetch.mcp.batch_fetch import batch_fetch_tool_async
+from paper_fetch.providers.oxfordacademic import OxfordAcademicClient
 from paper_fetch.providers.springer import SpringerClient
 from paper_fetch.resolve.query import ResolvedQuery
 from paper_fetch.runtime import RuntimeContext
@@ -19,8 +17,18 @@ from tests.support.supplementary import DOI, html_page
 
 
 @pytest.fixture
-def supplementary_server(monkeypatch):
+def supplementary_server(monkeypatch, request):
     calls = []
+    provider = getattr(request, "param", "springer")
+    client_class = (
+        OxfordAcademicClient if provider == "oxfordacademic" else SpringerClient
+    )
+    doi = "10.1093/bioinformatics/btaa161" if provider == "oxfordacademic" else DOI
+    links = (
+        '<div class="dataSuppLink"><a href="/support.csv">Supplementary data</a></div>'
+        if provider == "oxfordacademic"
+        else '<section id="supplementary"><a href="/support.csv">Supplementary data</a></section>'
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -28,9 +36,9 @@ def supplementary_server(monkeypatch):
             if self.path == "/support.csv":
                 body, content_type = b"a,b\n1,2\n", "text/csv"
             elif self.path == "/empty":
-                body, content_type = html_page(links="").encode(), "text/html"
+                body, content_type = html_page(doi, links="").encode(), "text/html"
             else:
-                body, content_type = html_page().encode(), "text/html"
+                body, content_type = html_page(doi, links=links).encode(), "text/html"
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -61,7 +69,7 @@ def supplementary_server(monkeypatch):
 
     monkeypatch.setattr(SafeRemoteUrlPolicy, "validate", validate_local)
     metadata = {
-        "doi": DOI,
+        "doi": doi,
         "title": "Attachment contract",
         "landing_page_url": base + "/article",
     }
@@ -69,26 +77,27 @@ def supplementary_server(monkeypatch):
         service,
         "resolve_paper",
         lambda query, **kwargs: ResolvedQuery(
-            query=query, query_kind="doi", doi=DOI, provider_hint="springer"
+            query=query, query_kind="doi", doi=doi, provider_hint=provider
         ),
     )
+    monkeypatch.setattr(cli, "resolve_paper", service.resolve_paper)
     monkeypatch.setattr(
         supplementary,
         "fetch_metadata_for_resolved_query",
-        lambda *a, **k: (dict(metadata), "springer", []),
+        lambda *a, **k: (dict(metadata), provider, []),
     )
     monkeypatch.setattr(
         supplementary,
         "_ranked_fulltext_provider_candidates",
-        lambda **kwargs: [("springer", "doi", "strong")],
+        lambda **kwargs: [(provider, "doi", "strong")],
     )
     monkeypatch.setattr(
         RuntimeContext,
         "get_clients",
-        lambda self: {"springer": SpringerClient(self.transport, self.env)},
+        lambda self: {provider: client_class(self.transport, self.env)},
     )
     monkeypatch.setattr(
-        SpringerClient,
+        client_class,
         "fetch_raw_fulltext",
         lambda *a, **k: pytest.fail("body request"),
     )
@@ -100,18 +109,24 @@ def supplementary_server(monkeypatch):
         thread.join()
 
 
+@pytest.mark.parametrize(
+    "supplementary_server", ["springer", "oxfordacademic"], indirect=True
+)
+@pytest.mark.parametrize("preset", ["temporary_read", "cacheable_read", "archive"])
 def test_cli_single_downloads_only_material_and_writes_index(
-    supplementary_server, tmp_path, capsys
+    supplementary_server, tmp_path, capsys, preset
 ):
-    _, calls = supplementary_server
+    metadata, calls = supplementary_server
     assert (
         cli.main(
             [
                 "fetch",
                 "--query",
-                DOI,
+                metadata["doi"],
                 "--target",
                 "supplementary",
+                "--preset",
+                preset,
                 "--output-dir",
                 str(tmp_path),
                 "--format",
@@ -120,11 +135,17 @@ def test_cli_single_downloads_only_material_and_writes_index(
         )
         == 0
     )
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["target_satisfied"] and receipt["error"] is None
+    assert receipt["acceptance"]["asset"] == "complete"
     outputs = list(tmp_path.glob("*_supplementary.json"))
     assert len(outputs) == 1
     payload = json.loads(outputs[0].read_text())
     assert payload["target"] == "supplementary"
-    assert payload["article"] is None and not payload["has_fulltext"]
+    assert payload["source"] == payload["acquisition"]["provider"]
+    assert payload["acquisition"]["route"] == "supplementary"
+    assert payload["acquisition"]["transport"] == "http"
+    assert payload["article"] is None and not payload["quality"]["has_fulltext"]
     materials = payload["supplementary"]["assets"]
     assert len(materials) == 1
     assert Path(materials[0]["path"]).read_bytes() == b"a,b\n1,2\n"
@@ -149,6 +170,8 @@ def test_cli_empty_single_and_batch_return_nonzero_with_empty_lists(
                 DOI,
                 "--target",
                 "supplementary",
+                "--preset",
+                "archive",
                 "--output-dir",
                 str(single),
                 "--format",
@@ -171,6 +194,8 @@ def test_cli_empty_single_and_batch_return_nonzero_with_empty_lists(
                 str(queries),
                 "--target",
                 "supplementary",
+                "--preset",
+                "archive",
                 "--output-dir",
                 str(batch),
                 "--format",
@@ -183,56 +208,14 @@ def test_cli_empty_single_and_batch_return_nonzero_with_empty_lists(
     assert record["acceptance"]["fetch"]["code"] == "no_result"
 
 
-def test_mcp_single_and_batch_keep_structured_materials(supplementary_server, tmp_path):
-    _, calls = supplementary_server
-    payload = fetch_paper_payload(
-        query=DOI,
-        target="supplementary",
-        download_dir=tmp_path / "single",
-        save_markdown=True,
-        env={},
-    )
-    assert payload["status"] == "ok"
-    assert payload["acceptance"]["overall"] == "complete"
-    assert payload["acceptance"]["content_requested"] is False
-    assert len(payload["supplementary"]["assets"]) == 1
-    assert len(list((tmp_path / "single").glob("*_supplementary.md"))) == 1
-    result = asyncio.run(
-        batch_fetch_tool_async(
-            queries=[DOI],
-            target="supplementary",
-            download_dir=tmp_path / "batch",
-            env={},
-        )
-    )
-    payload = result.structured_content
-    assert not result.is_error
-    assert payload["results"][0]["target"] == "supplementary"
-    assert payload["results"][0]["acceptance"]["overall"] == "complete"
-    assert len(payload["results"][0]["supplementary"]["assets"]) == 1
-
-
-@pytest.mark.parametrize("options", [{"no_download": True}, {"artifact_mode": "none"}])
-def test_mcp_discovery_without_archival(supplementary_server, tmp_path, options):
-    _, calls = supplementary_server
-    result = fetch_paper_payload(
-        query=DOI, target="supplementary", download_dir=tmp_path, env={}, **options
-    )
-    assert result["status"] == "ok"
-    assert result["acceptance"]["overall"] == "degraded"
-    assert result["supplementary"]["assets"][0]["archive_state"] == "not_archived"
-    assert calls == ["/article"]
-    assert not list(tmp_path.rglob("*.csv"))
-
-
 @pytest.mark.browser
 def test_browser_index_accepts_paywalled_abstract_without_body(monkeypatch, tmp_path):
-    from paper_fetch.providers import _playwright_browser as browser_fetcher
     from paper_fetch.providers.browser_runtime import (
         BrowserHtmlFetchOptions,
         BrowserHtmlReadiness,
         BrowserRuntimeConfig,
     )
+    from paper_fetch.providers.browser_runtime import html_fetcher as browser_fetcher
     from tests.support.offline_camoufox import prepared_browser
 
     with prepared_browser(monkeypatch) as browser:
@@ -268,7 +251,7 @@ def test_browser_index_accepts_paywalled_abstract_without_body(monkeypatch, tmp_
         monkeypatch.setattr(
             browser_fetcher, "open_browser_context", lambda *_a, **_k: (None, context)
         )
-        result = browser_fetcher.fetch_html_with_playwright(
+        result = browser_fetcher.fetch_browser_html(
             [url],
             publisher="science",
             config=BrowserRuntimeConfig(
@@ -277,11 +260,37 @@ def test_browser_index_accepts_paywalled_abstract_without_body(monkeypatch, tmp_
                 artifact_dir=tmp_path,
                 headless=True,
                 user_agent=None,
-                persist_storage_state=False,
             ),
             readiness=BrowserHtmlReadiness(wait_for_article_body=False),
             options=BrowserHtmlFetchOptions(supplementary_index=True),
         )
         assert result.final_url == abstract_url
         assert "support.csv" in result.html
-        assert result.staged_storage_state is None
+        assert not hasattr(result, "staged_storage_state")
+
+
+@pytest.mark.parametrize(
+    "restriction", ["--artifact-mode=none", "--asset-profile=none"]
+)
+def test_cli_explicit_download_restrictions_preserve_links(
+    supplementary_server, tmp_path, capsys, restriction
+):
+    metadata, calls = supplementary_server
+    code = cli.main(
+        [
+            "fetch",
+            "--query",
+            metadata["doi"],
+            "--target",
+            "supplementary",
+            "--output-dir",
+            str(tmp_path),
+            restriction,
+        ]
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert code == int(not receipt["target_satisfied"])
+    assert receipt["error"] is None
+    assert receipt["acceptance"]["asset_summary"]["not_archived"] == 1
+    assert "asset_not_archived" in receipt["warning_codes"]
+    assert calls == ["/article"]

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from bs4 import BeautifulSoup
+from dataclasses import replace
+
 import pytest
+from bs4 import BeautifulSoup
 
 from paper_fetch.extraction.html.provider_rules import (
     provider_html_rules,
@@ -79,11 +81,12 @@ def test_provider_specific_hooks_have_neutral_defaults() -> None:
     assert DomHooks().before_inline_formula_normalization is None
     assert DomHooks().render_table is None
     assert MarkdownHooks().keep_leading_auxiliary_block is None
-    for provider in ("pnas", "ams", "acs", "aip", "wiley"):
+    for provider in ("pnas", "ams", "aip", "wiley"):
         rules = provider_html_rules(provider)
         assert rules.dom_hooks.before_inline_formula_normalization is None
         assert rules.dom_hooks.render_table is None
         assert rules.markdown_hooks.keep_leading_auxiliary_block is None
+    assert provider_html_rules("acs").dom_hooks.render_table is not None
     assert provider_html_rules("science").dom_hooks.render_table is not None
     assert (
         provider_html_rules("iop").dom_hooks.before_inline_formula_normalization
@@ -94,7 +97,6 @@ def test_provider_specific_hooks_have_neutral_defaults() -> None:
 def test_inline_and_table_hooks_run_at_existing_normalization_stages(
     monkeypatch,
 ) -> None:
-    from dataclasses import replace
     from paper_fetch.providers.atypon_browser_workflow import normalization
 
     profile = normalization._publisher_profile("pnas")
@@ -139,7 +141,6 @@ def test_inline_and_table_hooks_run_at_existing_normalization_stages(
 
 
 def test_table_hook_none_uses_shared_rendering(monkeypatch) -> None:
-    from dataclasses import replace
     from paper_fetch.providers.atypon_browser_workflow import normalization
 
     profile = normalization._publisher_profile("pnas")
@@ -235,8 +236,8 @@ def test_post_content_policy_injects_provider_tokens_once() -> None:
 
 def test_iop_formula_registration_only_extends_shared_defaults() -> None:
     from paper_fetch.extraction.html.formula_rules import (
-        GENERIC_FORMULA_CONTAINER_TOKENS,
         GENERIC_DISPLAY_FORMULA_SELECTORS,
+        GENERIC_FORMULA_CONTAINER_TOKENS,
         display_formula_nodes,
         display_formula_selectors_for_profile,
         formula_container_tokens_for_profile,

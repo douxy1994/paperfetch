@@ -1,37 +1,35 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import unittest
+from dataclasses import asdict
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from paper_fetch.browser_preflight import BrowserPreflightResult
-from paper_fetch.config import BROWSER_BINARY_PATH_ENV_VAR
 from paper_fetch.config import (
-    AMS_STORAGE_STATE_JSON_ENV_VAR,
+    BROWSER_BINARY_PATH_ENV_VAR,
     BROWSER_PROFILE_DIR_ENV_VAR,
     BROWSER_USER_DATA_DIR_ENV_VAR,
-    WILEY_PROFILE_DIR_ENV_VAR,
-    WILEY_STORAGE_STATE_JSON_ENV_VAR,
-)
-from paper_fetch.providers.browser_runtime import (
-    load_runtime_config,
-    storage_state_path,
 )
 from paper_fetch.formula.paths import FORMULA_TOOLS_DIR_ENV_VAR
+from paper_fetch.providers.browser_runtime import (
+    load_runtime_config,
+)
+from paper_fetch.tracing import trace_event
 from tests._environment import (
     PRESERVED_CAMOUFOX_CACHE_HOME_ENV_VAR,
     PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR,
     PRESERVED_FORMULA_TOOLS_DIR_ENV_VAR,
 )
 from tests.live import _runtime_env
-from tests.support.live_acceptance import catalog_acceptance_report
 from tests.provider_benchmark_samples import (
     iter_provider_benchmark_samples,
     provider_benchmark_sample,
 )
+from tests.support.live_acceptance import catalog_acceptance_report
 
 
 def _ready_preflight(provider: str = "wiley") -> BrowserPreflightResult:
@@ -48,7 +46,8 @@ def test_isolated_live_env_reuses_prepared_camoufox_executable(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
-        "paper_fetch.providers.browser_runtime.byparr_engine.engine_name",
+        _runtime_env,
+        "engine_name",
         lambda: "camoufox",
     )
     executable = tmp_path / "byparr"
@@ -74,25 +73,22 @@ def test_isolated_live_env_derives_unique_provider_storage_paths() -> None:
     overridden = {
         BROWSER_PROFILE_DIR_ENV_VAR: "/real/shared-profile",
         BROWSER_USER_DATA_DIR_ENV_VAR: "/real/shared-user-data",
-        AMS_STORAGE_STATE_JSON_ENV_VAR: "/real/ams.json",
-        WILEY_PROFILE_DIR_ENV_VAR: "/real/wiley-profile",
-        WILEY_STORAGE_STATE_JSON_ENV_VAR: "/real/wiley.json",
     }
     env, tempdir = _runtime_env.build_isolated_live_env(overridden)
     try:
         for name in overridden:
             assert name not in env
         paths = {
-            provider: storage_state_path(
-                load_runtime_config(env, provider=provider, doi="10.1000/example")
-            )
+            provider: load_runtime_config(
+                env, provider=provider, doi="10.1000/example"
+            ).user_data_dir
             for provider in ("science", "wiley", "ams")
         }
         assert len(set(paths.values())) == len(paths)
         for provider, path in paths.items():
             assert path is not None
             assert path.is_relative_to(tempdir.name)
-            assert f"{provider}-camoufox" in path.parts
+            assert provider in path.parts
     finally:
         tempdir.cleanup()
 
@@ -155,14 +151,22 @@ def test_live_mcp_no_access_detection_requires_machine_readable_boundary() -> No
     assert _runtime_env.is_machine_readable_no_access(
         {
             "status": "ok",
-            "source_trail": ["route:provider_candidate_springer_access_boundary_stop"],
+            "trace": [
+                asdict(
+                    trace_event(
+                        "route",
+                        "provider_candidate_springer_access_boundary_stop",
+                        "info",
+                    )
+                )
+            ],
         }
     )
     assert not _runtime_env.is_machine_readable_no_access(
         {
             "status": "ok",
             "acceptance": {"content": "metadata_only"},
-            "source_trail": ["fulltext:springer_fail_html"],
+            "trace": [asdict(trace_event("fulltext", "springer_fail_html", "info"))],
         }
     )
 
@@ -193,7 +197,7 @@ def test_live_preflight_uses_nested_browser_runtime_availability() -> None:
     result = _ready_preflight()
 
     with (
-        mock.patch.object(_runtime_env, "require_camoufox_or_skip"),
+        mock.patch.object(_runtime_env, "require_browser_or_skip"),
         mock.patch.object(
             _runtime_env,
             "static_browser_capabilities",
@@ -222,7 +226,6 @@ def test_live_preflight_uses_nested_browser_runtime_availability() -> None:
     preflight.assert_called_once_with(
         "wiley",
         env={},
-        save_storage_state=True,
         download_dir=None,
         artifact_mode="none",
     )
@@ -233,7 +236,7 @@ def test_live_aip_preflight_does_not_persist_fingerprint_bound_state() -> None:
     result = _ready_preflight("aip")
 
     with (
-        mock.patch.object(_runtime_env, "require_camoufox_or_skip"),
+        mock.patch.object(_runtime_env, "require_browser_or_skip"),
         mock.patch.object(
             _runtime_env,
             "static_browser_capabilities",
@@ -256,7 +259,6 @@ def test_live_aip_preflight_does_not_persist_fingerprint_bound_state() -> None:
     preflight.assert_called_once_with(
         "aip",
         env={},
-        save_storage_state=False,
         download_dir=None,
         artifact_mode="none",
     )
@@ -264,7 +266,7 @@ def test_live_aip_preflight_does_not_persist_fingerprint_bound_state() -> None:
 
 def test_live_preflight_skips_nested_unavailable_browser_runtime() -> None:
     with (
-        mock.patch.object(_runtime_env, "require_camoufox_or_skip"),
+        mock.patch.object(_runtime_env, "require_browser_or_skip"),
         mock.patch.object(
             _runtime_env,
             "static_browser_capabilities",
@@ -291,7 +293,7 @@ def test_live_preflight_skips_nested_unavailable_browser_runtime() -> None:
 
 def test_live_preflight_rejects_malformed_static_capability_report() -> None:
     with (
-        mock.patch.object(_runtime_env, "require_camoufox_or_skip"),
+        mock.patch.object(_runtime_env, "require_browser_or_skip"),
         mock.patch.object(
             _runtime_env,
             "static_browser_capabilities",
@@ -311,12 +313,13 @@ def test_live_preflight_rejects_malformed_static_capability_report() -> None:
 def test_live_report_keeps_actual_data_after_assertion_or_skip(tmp_path, skip):
     import json
     import time
+
     from tests.support.live_acceptance import preserve_terminal_record
 
     record = {
         "provider": "science",
         "source": "science_html",
-        "source_trail": ["fulltext:science_html_ok"],
+        "trace": [asdict(trace_event("fulltext", "science_html", "ok"))],
         "acceptance": {"overall": "degraded"},
         "asset_paths": ["figure.png"],
         "performance": {"fetch_wall_seconds": 1.25},
@@ -355,6 +358,7 @@ def test_catalog_summary_requires_assertions_to_pass():
 def test_live_report_redaction_keeps_json_quoting_valid(tmp_path):
     import json
     import time
+
     from tests.support.live_acceptance import preserve_terminal_record
 
     record = {
@@ -389,6 +393,7 @@ def test_live_local_browser_check_never_visits_publisher(monkeypatch):
 
 def test_live_fetch_diagnostics_come_from_own_saved_artifact(tmp_path):
     import json
+
     from tests.support.live_acceptance import fetch_browser_diagnostics
 
     path = tmp_path / "diagnostics" / "pnas" / "10.1073_test" / "byparr.json"
@@ -429,10 +434,11 @@ def test_live_fetch_diagnostics_come_from_own_saved_artifact(tmp_path):
 def test_catalog_fetch_never_preflights_and_preserves_actual_failure(
     monkeypatch, tmp_path, status
 ):
-    from tests.live import test_live_publishers as live
-    from paper_fetch.workflow.types import PaperFetchFailure
-    from paper_fetch.failure import FailureDiagnostics
     import json
+
+    from paper_fetch.failure import FailureDiagnostics
+    from paper_fetch.workflow.types import PaperFetchFailure
+    from tests.live import test_live_publishers as live
 
     sample = provider_benchmark_sample("pnas")
     records = []
@@ -468,64 +474,3 @@ def test_catalog_fetch_never_preflights_and_preserves_actual_failure(
     assert saved["performance"]["fetch_wall_seconds"] == 1.5
     assert saved["terminal"]["reason_code"] == status
     assert saved["failure_details"] == {"retained": True}
-
-
-@pytest.mark.parametrize("fetch_error", [False, True])
-def test_mcp_fetch_calls_only_fetch_and_preserves_per_case_evidence(
-    monkeypatch, tmp_path, fetch_error
-):
-    import asyncio
-    import json
-    from contextlib import asynccontextmanager
-    from types import SimpleNamespace
-    from tests.live import test_live_mcp as live
-
-    calls = []
-
-    @asynccontextmanager
-    async def client(*args, **kwargs):
-        kwargs["errlog"].write("subprocess diagnostic")
-        yield None, None
-
-    class Session:
-        async def initialize(self):
-            pass
-
-        async def call_tool(self, name, args, **kwargs):
-            calls.append(name)
-            assert name == "fetch_paper"
-            if fetch_error:
-                raise RuntimeError("actual subprocess fetch failure")
-            return SimpleNamespace(
-                structured_content={"status": "no_access"}, is_error=True
-            )
-
-    @asynccontextmanager
-    async def session(*args, **kwargs):
-        yield Session()
-
-    monkeypatch.setenv("PAPER_FETCH_LIVE_ARTIFACT_DIR", str(tmp_path))
-    monkeypatch.setattr(live, "stdio_client", client)
-    monkeypatch.setattr(live, "ClientSession", session)
-    outputs = []
-    for name in ("camoufox", "byparr"):
-        case = live.LiveMcpServerTests(
-            methodName=f"test_pnas_{name}_live_via_mcp_reports_progress_and_logs"
-        )
-        case.env = {}
-        if fetch_error:
-            with pytest.raises(RuntimeError, match="actual subprocess fetch failure"):
-                asyncio.run(case._call_fetch(query="10.1073/test", provider="pnas"))
-        else:
-            asyncio.run(case._call_fetch(query="10.1073/test", provider="pnas"))
-        outputs.append(case.fetch_output_dir)
-        saved = json.loads((case.fetch_output_dir / "fetch-result.json").read_text())
-        assert saved["preflight"] is None
-        assert saved["preflight_seconds"] == 0
-        assert saved["is_error"] is True
-        assert (
-            case.fetch_output_dir / "stderr.log"
-        ).read_text() == "subprocess diagnostic"
-    assert calls == ["fetch_paper", "fetch_paper"]
-    assert outputs[0] != outputs[1]
-    assert all((output / "fetch-result.json").exists() for output in outputs)

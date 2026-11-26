@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall, raise_for_paywall
-
-from pathlib import Path
 import tempfile
-from typing import Any
 from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 from ..config import build_browser_user_agent, build_publisher_user_agent
 from ..extraction.html import decode_html
@@ -23,17 +21,17 @@ from ..extraction.html.provider_rules import (
 )
 from ..http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-    HttpTransport,
-    HttpRequestPolicy,
     PDF_MIME_TYPE,
+    HttpRequestPolicy,
+    HttpTransport,
     RequestFailure,
     redact_url_for_diagnostics,
 )
 from ..http.headers import header_value
 from ..metadata.types import ProviderMetadata
 from ..models import AssetProfile
-from ..provider_contracts import ProviderSpec
 from ..publisher_identity import normalize_doi
+from ..quality.access_boundary import propagate_paywall, raise_for_paywall
 from ..quality.html_availability import (
     HtmlQualityAssessor,
     availability_failure_message,
@@ -50,17 +48,27 @@ from ..reason_codes import (
     PDF_FALLBACK,
 )
 from ..runtime import RuntimeContext
-from ..tracing import download_marker, fulltext_marker, trace_from_markers
+from ..tracing import TraceEvent, download_event, fulltext_event
 from ..utils import normalize_text
 from . import _ieee_browser_html as ieee_browser_html
 from . import _ieee_html as ieee_html
 from . import _ieee_landing as ieee_landing
 from . import _ieee_metadata as ieee_metadata
 from . import _ieee_recovery_policy as ieee_recovery_policy
-from ._ieee_routes import IEEE_ROUTES, landing_route_name
 from . import _ieee_supplementary as ieee_supplementary
 from . import _ieee_url as ieee_url
 from . import browser_runtime
+from ._definitions import PROVIDER_DEFINITIONS
+from ._ieee_asset_identity import IEEE_ASSET_RETRY_POLICY
+from ._ieee_asset_recovery import annotate_ieee_preview
+from ._ieee_routes import landing_route_name
+from ._ieee_supplement_click import find_ieee_missing_link
+from ._payloads import (
+    build_provider_payload,
+)
+from ._payloads import (
+    provider_failure_diagnostics as _provider_failure_diagnostics,
+)
 from ._pdf_common import (
     pdf_asset_output_dir,
     pdf_asset_profile_from_context,
@@ -74,11 +82,7 @@ from ._pdf_fallback import (
     fetch_pdf_over_http,
     fetch_pdf_with_browser,
 )
-from ._payloads import (
-    build_provider_payload,
-    provider_failure_diagnostics as _provider_failure_diagnostics,
-)
-from ._registry import ProviderBundle
+from ._registry import BrowserAssetPolicy, ProviderBundle
 from ._waterfall import (
     DEFAULT_WATERFALL_CONTINUE_CODES,
     ProviderWaterfallState,
@@ -90,12 +94,16 @@ from .base import (
     ProviderClient,
     ProviderFailure,
     ProviderStatusResult,
-    RawFulltextPayload as _RawFulltextPayload,
     build_provider_status_check,
     combine_provider_failures,
     map_request_failure,
     summarize_capability_status,
 )
+from .base import (
+    RawFulltextPayload as _RawFulltextPayload,
+)
+
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["ieee"]
 
 __all__ = ["IeeeClient"]
 
@@ -346,7 +354,7 @@ class IeeeClient(ProviderClient):
             reason="Downloaded full text from the IEEE Xplore dynamic HTML route.",
             extracted_assets=extracted_assets,
             browser_context_seed=landing_attempt.browser_context_seed,
-            trace_markers=[fulltext_marker("ieee", "ok", route="html")],
+            trace_events=[fulltext_event("ieee", "ok", route="html")],
         )
 
     def _fetch_browser_html_payload(
@@ -381,7 +389,7 @@ class IeeeClient(ProviderClient):
         html_failure_message: str,
         warnings: list[str],
         context: RuntimeContext,
-        html_trace_markers: list[str] | None = None,
+        html_trace_events: list[TraceEvent] | None = None,
     ) -> _RawFulltextPayload:
         document_url = self._document_url(landing_attempt.article_number)
         candidates = ieee_url._pdf_candidates(landing_attempt)
@@ -521,12 +529,11 @@ class IeeeClient(ProviderClient):
             html_failure_message=html_failure_message,
             needs_local_copy=True,
             warnings=[*payload_warnings, *pdf_fetch_result_warnings(pdf_result)],
-            trace_markers=[
+            trace_events=[
                 *list(
-                    html_trace_markers
-                    or [fulltext_marker("ieee", "fail", route="html")]
+                    html_trace_events or [fulltext_event("ieee", "fail", route="html")]
                 ),
-                fulltext_marker("ieee", "ok", route=PDF_FALLBACK),
+                fulltext_event("ieee", "ok", route=PDF_FALLBACK),
             ],
         )
 
@@ -535,7 +542,7 @@ class IeeeClient(ProviderClient):
         landing_attempt: ieee_metadata.IeeeLandingAttempt,
         *,
         warnings: list[str],
-        trace_markers: list[str],
+        trace_events: list[TraceEvent],
         diagnostics: Mapping[str, Any] | None = None,
     ) -> _RawFulltextPayload:
         markdown_text = ieee_metadata._abstract_markdown(
@@ -558,7 +565,7 @@ class IeeeClient(ProviderClient):
             diagnostics=diagnostics,
             reason="IEEE provider route only exposed abstract-level content.",
             warnings=warnings,
-            trace_markers=[*trace_markers, fulltext_marker("ieee", ABSTRACT_ONLY)],
+            trace_events=[*trace_events, fulltext_event("ieee", ABSTRACT_ONLY)],
         )
 
     def fetch_raw_fulltext(
@@ -598,7 +605,7 @@ class IeeeClient(ProviderClient):
                     html_failure_message=html_failure_message,
                     warnings=[],
                     context=runtime_context,
-                    html_trace_markers=state.source_trail,
+                    html_trace_events=state.events,
                 )
             except PdfFetchFailure as exc:
                 propagate_paywall(exc)
@@ -609,7 +616,7 @@ class IeeeClient(ProviderClient):
             return self._abstract_only_payload(
                 landing_attempt,
                 warnings=[],
-                trace_markers=state.source_trail,
+                trace_events=state.events,
                 diagnostics={
                     "html_failure": _provider_failure_diagnostics(
                         state.failure("html")
@@ -648,10 +655,10 @@ class IeeeClient(ProviderClient):
                 combined.code,
                 "IEEE full text could not be retrieved. " + combined.message,
                 warnings=state.warnings,
-                source_trail=[
-                    fulltext_marker("ieee", "fail", route="html"),
-                    fulltext_marker("ieee", "fail", route="browser_html"),
-                    fulltext_marker("ieee", "fail", route="pdf"),
+                trace=[
+                    fulltext_event("ieee", "fail", route="html"),
+                    fulltext_event("ieee", "fail", route="browser_html"),
+                    fulltext_event("ieee", "fail", route="pdf"),
                 ],
             )
 
@@ -663,7 +670,7 @@ class IeeeClient(ProviderClient):
                     run=lambda _state: self._fetch_dynamic_html_payload(
                         landing_attempt, context=runtime_context
                     ),
-                    failure_marker=fulltext_marker("ieee", "fail", route="html"),
+                    failure_event=fulltext_event("ieee", "fail", route="html"),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
                         f"IEEE dynamic HTML route was not usable ({failure.message}); "
@@ -680,9 +687,7 @@ class IeeeClient(ProviderClient):
                     condition=lambda state: _ieee_html_browser_recovery_allowed(
                         state.failure("html")
                     ),
-                    failure_marker=fulltext_marker(
-                        "ieee", "fail", route="browser_html"
-                    ),
+                    failure_event=fulltext_event("ieee", "fail", route="browser_html"),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
                         f"IEEE browser HTML fallback was not usable ({failure.message}); attempting PDF fallback."
@@ -692,7 +697,7 @@ class IeeeClient(ProviderClient):
                     label="pdf",
                     route_name="direct_pdf",
                     run=run_pdf,
-                    failure_marker=fulltext_marker("ieee", "fail", route="pdf"),
+                    failure_event=fulltext_event("ieee", "fail", route="pdf"),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
                         f"IEEE PDF fallback was not usable ({failure.message})."
@@ -811,9 +816,7 @@ class IeeeClient(ProviderClient):
             return artifacts
         pdf_assets = list(content.extracted_assets if content is not None else [])
         skip_trace = (
-            []
-            if pdf_assets
-            else trace_from_markers([download_marker("ieee_assets_skipped_text_only")])
+            [] if pdf_assets else [download_event("ieee_assets_skipped_text_only")]
         )
         return ProviderArtifacts(
             assets=[*list(artifacts.assets), *pdf_assets],
@@ -825,26 +828,20 @@ class IeeeClient(ProviderClient):
 
 
 PROVIDER_BUNDLE = ProviderBundle(
-    client_factory=IeeeClient,
-    catalog=ProviderSpec(
-        name="ieee",
-        display_name="IEEE",
-        official=True,
-        domains=("ieeexplore.ieee.org",),
-        doi_prefixes=("10.1109/",),
-        publisher_aliases=(
-            "ieee",
-            "institute of electrical and electronics engineers",
-        ),
-        asset_default="body",
-        probe_capability="routing_signal",
-        provider_managed_abstract_only=True,
-        status_order=6,
-        routes=IEEE_ROUTES,
+    browser_asset_policy=BrowserAssetPolicy(
+        supplement_missing_link=find_ieee_missing_link,
+        supplement_ignore_tracking_query=True,
+        click_supplements=True,
+        browser_first_preview=True,
+        annotate_preview=annotate_ieee_preview,
+        retry_policy=IEEE_ASSET_RETRY_POLICY,
+        exact_retry_identity=True,
     ),
+    client_factory=IeeeClient,
+    catalog=_PROVIDER_DEFINITION.catalog,
     html_rules=ProviderHtmlRules(
-        name="ieee",
-        noise_profile="ieee",
+        name=_PROVIDER_DEFINITION.rules_name,
+        noise_profile=_PROVIDER_DEFINITION.noise_profile,
         cleanup=ProviderCleanupRules(
             markdown_promo_tokens=IEEE_MARKDOWN_PROMO_TOKENS,
             extraction_cleanup_selectors=IEEE_EXTRACTION_CLEANUP_SELECTORS,
@@ -859,5 +856,5 @@ PROVIDER_BUNDLE = ProviderBundle(
             overrides=IEEE_AVAILABILITY_OVERRIDES,
         ),
     ),
-    sources=("ieee_html", "ieee_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
 )

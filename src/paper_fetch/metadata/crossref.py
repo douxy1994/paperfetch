@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import urllib.parse
-from typing import Any
 from collections.abc import Mapping
+from typing import Any
 
 from ..config import build_user_agent
 from ..errors import ProviderFailure
@@ -15,8 +15,9 @@ from ..http import (
     provider_request_policy,
 )
 from ..metadata.types import CrossrefMetadata, FulltextLink, ReferenceMetadata
-from ..publisher_identity import normalize_doi
 from ..providers.base import map_request_failure
+from ..publication_dates import publication_date
+from ..publisher_identity import normalize_doi
 from ..reason_codes import IDENTITY_MISMATCH, NO_RESULT, NOT_SUPPORTED
 from ..utils import (
     date_parts_to_string,
@@ -50,7 +51,9 @@ class CrossrefLookupClient:
             params["mailto"] = self.mailto
         return params
 
-    def fetch_metadata(self, query: Mapping[str, str | None]) -> CrossrefMetadata:
+    def fetch_metadata(
+        self, query: Mapping[str, str | None], *, timeout: float | None = None
+    ) -> CrossrefMetadata:
         doi = normalize_doi(query.get("doi"))
         article_title = (query.get("article_title") or "").strip()
         journal_title = (query.get("journal_title") or "").strip()
@@ -64,6 +67,7 @@ class CrossrefLookupClient:
                     headers=self.headers(),
                     query=self.query_params(),
                     request_policy=provider_request_policy("crossref", "metadata"),
+                    timeout=timeout,
                 )
             except RequestFailure as exc:
                 raise _map_crossref_request_failure(exc) from exc
@@ -244,12 +248,42 @@ class CrossrefLookupClient:
             "authors": authors,
             "keywords": keywords,
             "abstract": strip_html_tags(message.get("abstract")),
-            "published": first_non_empty(
-                date_parts_to_string(message.get("published-print")),
-                date_parts_to_string(message.get("published-online")),
-                date_parts_to_string(message.get("issued")),
-                date_parts_to_string(message.get("created")),
-            ),
+            "article_type": message.get("type"),
+            "publication_dates": [
+                date
+                for key, kind in (
+                    ("published-print", "print"),
+                    ("published-online", "online"),
+                    ("issued", "issued"),
+                    ("published", "unspecified"),
+                    ("created", "created"),
+                )
+                for date in publication_date(
+                    kind, date_parts_to_string(message.get(key)), "crossref:" + key
+                )
+            ],
+            "relations": [
+                {
+                    "kind": kind,
+                    "doi": normalize_doi(str(relation["id"])),
+                    "source": "crossref:relation",
+                }
+                for kind, relations in (message.get("relation") or {}).items()
+                for relation in relations
+                if isinstance(relation, dict)
+                and relation.get("id-type") == "doi"
+                and relation.get("id")
+            ],
+            "update_to": [
+                {
+                    "kind": item.get("type") or "unspecified",
+                    "doi": normalize_doi(str(item.get("DOI") or "")),
+                    "source": "crossref:update-to",
+                    "updated": item.get("updated"),
+                }
+                for item in message.get("update-to") or []
+                if isinstance(item, dict)
+            ],
             "landing_page_url": first_non_empty(
                 message.get("resource", {}).get("primary", {}).get("URL")
                 if isinstance(message.get("resource"), dict)

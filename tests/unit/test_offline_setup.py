@@ -3,14 +3,14 @@ from __future__ import annotations
 import io
 import json
 import os
-from pathlib import Path
 import stat
+import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-import zipfile
 
-from dotenv import dotenv_values
 import pytest
+from dotenv import dotenv_values
 
 from paper_fetch import offline_setup as wizard
 from paper_fetch import offline_windows_tools as windows
@@ -317,7 +317,7 @@ def test_browser_uses_combined_runtime_preparation(setup, monkeypatch):
     prepare = Mock(side_effect=lambda setup, **kw: setup.report("Byparr", "ready"))
     monkeypatch.setattr(offline_browsers, "prepare", prepare)
     setup.browser(selected=True)
-    prepare.assert_called_once_with(setup, selection="all", interactive=True)
+    prepare.assert_called_once_with(setup, interactive=True)
     assert "Byparr: ready" in setup.summary()
 
 
@@ -614,8 +614,22 @@ def test_detected_image_reports_ready_once_with_conversion_evidence(
 
 
 def test_preparation_shortens_only_known_camoufox_warning(setup, monkeypatch, capsys):
+    import sys
     import warnings
-    from camoufox._warnings import LeakWarning, WARNINGS_DATA
+    from types import SimpleNamespace
+
+    class LeakWarning(UserWarning):
+        pass
+
+    WARNINGS_DATA = {"canvas_noise": "Known Canvas warning"}
+    monkeypatch.setitem(
+        sys.modules,
+        "camoufox._warnings",
+        SimpleNamespace(LeakWarning=LeakWarning, WARNINGS_DATA=WARNINGS_DATA),
+    )
+    monkeypatch.setattr(
+        "paper_fetch.browser_runtime_policy.engine_name", lambda: "camoufox"
+    )
 
     original = warnings.showwarning
     manager = Mock()

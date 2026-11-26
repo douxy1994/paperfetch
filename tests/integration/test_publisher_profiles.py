@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
+from pathlib import Path
 
-from filelock import FileLock
 import pytest
-
-from paper_fetch.providers.browser_runtime.backends.camoufox import (
-    DEFAULT_CAMOUFOX_BACKEND,
-)
+from filelock import FileLock
 
 from paper_fetch.providers.browser_runtime import profile
-
+from paper_fetch.providers.browser_runtime.backends.byparr import (
+    DEFAULT_BYPARR_BACKEND,
+)
 from paper_fetch.providers.browser_runtime.context import (
     browser_context,
     open_browser_context,
@@ -28,8 +26,7 @@ from paper_fetch.providers.browser_runtime.types import BrowserRuntimeFailure
 from paper_fetch.runtime import RuntimeContext
 from tests.support.publisher_profiles import NativeProfileDouble
 
-
-load_runtime_config = DEFAULT_CAMOUFOX_BACKEND.load_runtime_config
+load_runtime_config = DEFAULT_BYPARR_BACKEND.load_runtime_config
 
 
 @pytest.fixture
@@ -98,9 +95,6 @@ def test_process_lease_wait_obeys_cancel_deadline_and_releases_on_exception(
     )
     try:
         assert process.stdout.readline().strip() == "locked"
-        with pytest.raises(BrowserRuntimeFailure) as error:
-            open_browser_context(replace(config, timeout_ms=120))
-        assert error.value.kind == "browser_profile_lock_timeout"
         with RuntimeContext(env={}) as runtime:
             timer = threading.Timer(0.08, runtime.fence_commits)
             timer.start()
@@ -134,8 +128,8 @@ def native_config(config, monkeypatch):
         pytest.skip(
             "managed macOS bundle persistence is exercised by the existing native bundle gate"
         )
-    from tests._environment import PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR
     from paper_fetch.providers.browser_runtime import byparr_engine
+    from tests._environment import PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR
 
     monkeypatch.setattr(byparr_engine, "engine_name", lambda: "camoufox")
 
@@ -175,9 +169,9 @@ def native_config(config, monkeypatch):
 
 @pytest.fixture
 def offline_assets():
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import struct
     import zlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     def chunk(kind, body):
         return (
@@ -235,12 +229,9 @@ def test_native_cookie_localstorage_survive_restart_and_all_entrypoints_borrow(
     native_config,
     offline_assets,
 ):
-    from paper_fetch.providers._playwright_browser import fetch_html_with_playwright
+    from paper_fetch.providers._pdf_fallback import _open_pdf_browser_context
+    from paper_fetch.providers.browser_runtime.html_fetcher import fetch_browser_html
     from paper_fetch.providers.browser_runtime.types import BrowserHtmlReadiness
-    from paper_fetch.providers._pdf_fallback import (
-        _open_pdf_browser_context,
-        _PdfBrowserLaunch,
-    )
     from paper_fetch.providers.browser_workflow.fetchers.context import (
         BrowserDocumentFetcherOptions,
     )
@@ -279,10 +270,12 @@ def test_native_cookie_localstorage_survive_restart_and_all_entrypoints_borrow(
             ]
         )
         page.close()
-        html_result = fetch_html_with_playwright(
+        html_result = fetch_browser_html(
             [asset_root + "/body"],
             publisher="pnas",
-            config=replace(config, persist_storage_state=False),
+            config=replace(
+                config,
+            ),
             runtime_context=runtime,
             wait_seconds=0,
             readiness=BrowserHtmlReadiness(wait_for_article_body=False),
@@ -291,14 +284,12 @@ def test_native_cookie_localstorage_survive_restart_and_all_entrypoints_borrow(
         assert html_result.diagnostics["browser_runtime_trace"]["persistent_profile"][
             "context_reused"
         ]
-        assert not html_result.diagnostics["browser_runtime_trace"][
-            "storage_state_load"
-        ]["used"]
+        assert (
+            "storage_state_load" not in html_result.diagnostics["browser_runtime_trace"]
+        )
         with browser_context(config, runtime_context=runtime) as html:
             assert html.context is context
-        _, pdf = _open_pdf_browser_context(
-            _PdfBrowserLaunch(runtime, config), sanitized_storage_state_path=None
-        )
+        _, pdf = _open_pdf_browser_context(config, runtime=runtime)
         assert pdf is context
         response = pdf.request.get(asset_root + "/article.pdf")
         assert response.body() == assets["/article.pdf"][1]
@@ -332,11 +323,14 @@ def test_native_cookie_localstorage_survive_restart_and_all_entrypoints_borrow(
                 probe.evaluate("localStorage.getItem('profile-test')") == "persistent"
             )
             probe.close()
-    # Reopen with JSON export disabled: only native files can restore this state.
+    # Reopen the native directory to restore cookies and local storage.
     assert not (profile.profile_path(config) / "storage-state.json").exists()
     with RuntimeContext(env={}) as runtime:
         _, context = open_browser_context(
-            replace(config, persist_storage_state=False), runtime_context=runtime
+            replace(
+                config,
+            ),
+            runtime_context=runtime,
         )
         context.route(
             "https://www.pnas.org/**",
@@ -390,9 +384,7 @@ def test_external_native_os_lock_is_reported_without_removing_files(
 
 
 @pytest.mark.browser
-def test_auth_reopens_same_native_profile_and_json_failure_is_auxiliary(
-    native_config, monkeypatch
-):
+def test_auth_reopens_same_native_profile(native_config, monkeypatch):
     if (
         os.name != "nt"
         and not os.environ.get("DISPLAY")
@@ -422,15 +414,6 @@ def test_auth_reopens_same_native_profile_and_json_failure_is_auxiliary(
 
     monkeypatch.setattr(profile.ByparrManager, "new_context", routed_context)
     monkeypatch.setattr(auth, "ensure_runtime_ready", lambda runtime: None)
-    monkeypatch.setattr(
-        auth,
-        "commit_staged_storage_state",
-        lambda *args, **kwargs: {
-            "attempted": True,
-            "saved": False,
-            "reason": "save_failed",
-        },
-    )
     result = auth.authenticate_provider_profile(
         provider="pnas",
         confirm=lambda prompt: None,
@@ -441,7 +424,7 @@ def test_auth_reopens_same_native_profile_and_json_failure_is_auxiliary(
         },
     )
     assert result.verified
-    assert result.json_export["saved"] is False
+    assert not (result.profile_dir / "storage-state.json").exists()
     assert launches == [
         (str(profile.profile_path(native_config)), False),
         (str(profile.profile_path(native_config)), True),

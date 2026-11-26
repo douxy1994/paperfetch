@@ -4,23 +4,26 @@ from dataclasses import asdict, replace
 
 from paper_fetch.artifacts import ArtifactStore
 from paper_fetch.extraction.html.assets import merge_extracted_and_downloaded_assets
-from paper_fetch.models import FetchEnvelope
+from paper_fetch.models import FetchEnvelope, Quality
 from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
 from paper_fetch.providers.plos import (
     PlosClient,
-    parse_plos_xml,
     _plos_figure_candidates,
+    parse_plos_xml,
 )
 from paper_fetch.quality.assets import build_asset_quality_summary
 from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
-from tests.golden_criteria import golden_criteria_asset, golden_criteria_sample_for_doi
-from tests.golden_criteria import source_selections
+from tests.golden_criteria import (
+    golden_criteria_asset,
+    golden_criteria_sample_for_doi,
+    source_selections,
+)
 from tests.paths import REPO_ROOT
 from tests.support._paper_fetch_support import FixtureHtmlTransport
 from tests.support.acquired_publisher_inputs import (
-    captured_body,
-    capture_records,
     _response,
+    capture_records,
+    captured_body,
 )
 from tests.support.arxiv_graphic_replay import GRAPHIC_IDS, graphic_payload
 from tests.support.captured_images import download_captured_images
@@ -64,9 +67,9 @@ def finish_asset_replay(article, output_dir, *, discovered=None, downloaded=None
     envelope = FetchEnvelope(
         doi=article.doi,
         source=article.source,
-        has_fulltext=article.quality.has_fulltext,
         article=article,
         markdown=markdown,
+        quality=Quality(has_fulltext=article.quality.has_fulltext),
     )
     acceptance = evaluate_fetch_acceptance(
         envelope, asset_profile="body", require_local_body_assets=True
@@ -127,12 +130,28 @@ def replay_completed_signed_paper(doi, output_dir):
             *existing.values(),
             *download_captured_images(doi, remaining, output_dir),
         ]
+    elif row["provider"] == "acs":
+        # The signed-image collection captured the body figures and table images.
+        # Preserve the additional graphical abstract in the complete article below.
+        recorded = {m["current_url"] for m in row["mappings"]}
+        collected = [
+            a
+            for a in candidates
+            if any(
+                a.get(k) in recorded for k in ("url", "preview_url", "full_size_url")
+            )
+        ]
+        assert len(collected) == len(recorded)
+        downloaded = download_captured_images(doi, collected, output_dir)
     else:
         downloaded = download_captured_images(doi, candidates, output_dir)
     client, metadata, payload, old_candidates, _ = extract_signed_fixture_payload(
         row, REPO_ROOT / row["old_source"], empty, output_dir
     )
-    article = client.to_article_model(metadata, payload, downloaded_assets=downloaded)
+    delivered = downloaded
+    if row["provider"] == "acs":
+        delivered = merge_extracted_and_downloaded_assets(candidates, downloaded)
+    article = client.to_article_model(metadata, payload, downloaded_assets=delivered)
     article, markdown, acceptance = finish_asset_replay(article, output_dir)
     return article, markdown, acceptance, downloaded, row, old_candidates
 

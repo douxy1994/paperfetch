@@ -25,6 +25,7 @@ OFFICIAL_FULL_SIZE_NOT_EXPOSED = "official_full_size_not_exposed"
 IDENTITY_MISMATCH = "identity_mismatch"
 AUTH_FINAL_URL_INVALID = "auth_final_url_invalid"
 AUTH_REPLAY_FAILED = "auth_replay_failed"
+AUTH_REQUIRED = "auth_required"
 AUTH_STATE_SAVE_FAILED = "auth_state_save_failed"
 AUTH_STATE_STAGE_FAILED = "auth_state_stage_failed"
 XML_SIZE_EXCEEDED = "xml_size_exceeded"
@@ -81,6 +82,7 @@ __all__ = [
     "ASSET_PIXEL_LIMIT_EXCEEDED",
     "AUTH_FINAL_URL_INVALID",
     "AUTH_REPLAY_FAILED",
+    "AUTH_REQUIRED",
     "AUTH_STATE_SAVE_FAILED",
     "AUTH_STATE_STAGE_FAILED",
     "AWS_WAF_CHALLENGE",

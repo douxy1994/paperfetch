@@ -4,28 +4,53 @@ from __future__ import annotations
 
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator, Sequence
 from collections.abc import Mapping as MappingABC
 from types import MappingProxyType
-from typing import Any
+from typing import Any, overload
 
 from .acquisition import AcquisitionProvenance
-from .providers import load_builtin_provider_bundles
-
+from .provider_contracts import (
+    ATYPON_DEFAULT_PDF_PATH_TEMPLATES as ATYPON_DEFAULT_PDF_PATH_TEMPLATES,
+)
+from .provider_contracts import (
+    DEFAULT_BODY_TEXT_THRESHOLDS as DEFAULT_BODY_TEXT_THRESHOLDS,
+)
 from .provider_contracts import (
     AssetDefault as AssetDefault,
-    MetadataProbeShortCircuit as MetadataProbeShortCircuit,
-    ProviderRouteKind as ProviderRouteKind,
-    ProviderRouteTransport as ProviderRouteTransport,
+)
+from .provider_contracts import (
     BodyTextThresholds as BodyTextThresholds,
-    DEFAULT_BODY_TEXT_THRESHOLDS as DEFAULT_BODY_TEXT_THRESHOLDS,
-    ATYPON_DEFAULT_PDF_PATH_TEMPLATES as ATYPON_DEFAULT_PDF_PATH_TEMPLATES,
+)
+from .provider_contracts import (
+    MetadataProbeShortCircuit as MetadataProbeShortCircuit,
+)
+from .provider_contracts import (
     PdfSourcePathTemplate as PdfSourcePathTemplate,
+)
+from .provider_contracts import (
+    ProviderRouteKind as ProviderRouteKind,
+)
+from .provider_contracts import (
     ProviderRouteSpec as ProviderRouteSpec,
+)
+from .provider_contracts import (
+    ProviderRouteTransport as ProviderRouteTransport,
+)
+from .provider_contracts import (
     ProviderSpec as ProviderSpec,
+)
+from .provider_contracts import (
     RouteExecutionPolicy as RouteExecutionPolicy,
-    _default_route_timeout as _default_route_timeout,
+)
+from .provider_contracts import (
     _default_route_acceptance as _default_route_acceptance,
 )
+from .provider_contracts import (
+    _default_route_timeout as _default_route_timeout,
+)
+from .providers._definitions import BUILTIN_PROVIDER_DEFINITIONS
+from .providers._registry import ProviderBundle, provider_bundle
 
 
 def _normalize_catalog_token(value: str | None) -> str:
@@ -37,9 +62,7 @@ def _normalize_hostname(value: str | None) -> str:
     if not normalized:
         return ""
     if "://" in normalized:
-        from urllib.parse import urlparse
-
-        return _normalize_catalog_token(urlparse(normalized).hostname)
+        return _normalize_catalog_token(urllib.parse.urlparse(normalized).hostname)
     if "/" in normalized:
         normalized = normalized.split("/", 1)[0]
     if "@" in normalized:
@@ -672,22 +695,59 @@ def provider_supports_metadata_api_probe(provider_name: str | None) -> bool:
     return provider_probe_capability(provider_name) == "metadata_api"
 
 
-PROVIDER_BUNDLES = tuple(
-    sorted(
-        load_builtin_provider_bundles(),
-        key=lambda bundle: bundle.catalog.status_order,
-    )
-)
-PROVIDER_BUNDLE_MAP = MappingProxyType(
-    {bundle.catalog.name: bundle for bundle in PROVIDER_BUNDLES}
-)
 PROVIDER_CATALOG: MappingABC[str, ProviderSpec] = MappingProxyType(
-    {name: bundle.catalog for name, bundle in PROVIDER_BUNDLE_MAP.items()}
+    {
+        definition.catalog.name: definition.catalog
+        for definition in BUILTIN_PROVIDER_DEFINITIONS
+    }
 )
 SOURCE_PROVIDER_MAP: MappingABC[str, str] = MappingProxyType(
     {
-        source: bundle.catalog.name
-        for bundle in PROVIDER_BUNDLES
-        for source in bundle.sources
+        source: definition.catalog.name
+        for definition in BUILTIN_PROVIDER_DEFINITIONS
+        for source in definition.sources
     }
 )
+
+
+class _ProviderBundleMap(MappingABC[str, ProviderBundle]):
+    def __getitem__(self, name: str) -> ProviderBundle:
+        if name not in PROVIDER_CATALOG:
+            raise KeyError(name)
+        return provider_bundle(name)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(PROVIDER_CATALOG)
+
+    def __len__(self) -> int:
+        return len(PROVIDER_CATALOG)
+
+
+class _ProviderBundles(Sequence[ProviderBundle]):
+    def __len__(self) -> int:
+        return len(PROVIDER_CATALOG)
+
+    @overload
+    def __getitem__(self, index: int) -> ProviderBundle: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[ProviderBundle, ...]: ...
+
+    def __getitem__(
+        self, index: int | slice
+    ) -> ProviderBundle | tuple[ProviderBundle, ...]:
+        names = tuple(PROVIDER_CATALOG)
+        if isinstance(index, slice):
+            return tuple(provider_bundle(name) for name in names[index])
+        return provider_bundle(names[index])
+
+
+PROVIDER_BUNDLE_MAP = _ProviderBundleMap()
+PROVIDER_BUNDLES = _ProviderBundles()
+
+
+def provider_supports_supplementary(provider: str) -> bool:
+    from .providers._definitions import PROVIDER_DEFINITIONS
+
+    definition = PROVIDER_DEFINITIONS.get(_normalize_catalog_token(provider))
+    return definition is not None and "supplementary" in definition.targets

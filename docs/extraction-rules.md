@@ -198,7 +198,7 @@ arXiv 旧版单个 `ltx_personname` 内可以包含多个逗号分隔姓名及�
 - 边界说明：
   - 这条规则不删除 caption，也不改变 `Asset.heading` / `Asset.caption` 数据；它只约束最终 Markdown 图片引用行。
   - 第三方原始 Markdown 只有在项目注入图片或重写图片链接时才会被短 alt 规范化。
-  - `Figure 2.2`、`Figure A.1` 这类结构短标签必须保留；它们不是长 caption。
+  - `Figure 2.2`、`Figure A.1`、Elsevier 原文 `Figura 1` 和 IEEE `Table I/II` 这类结构短标签必须保留；对象类型由内部渲染接口传递，完整图注独立呈现。
   - 本地化时优先保留当前正文出现位置的图号；同一图片文件可在不同位置对应不同图号。仅当当前 alt 缺少编号时，才使用资产 heading 补足。DDPM 原文的 Figure 13/14 与 Figure 1/6 复用文件，但图号不能被覆盖。
   - `Listing 1` 这类代码清单标签也是结构短标签；publisher 把 listing 作为 figure image 发布时不能降级成 `Figure` 或 `Image`。
 
@@ -230,6 +230,10 @@ arXiv 旧版单个 `ltx_personname` 内可以包含多个逗号分隔姓名及�
 ### Markdown inline citation normalize 不能破坏非引用语义和图片块边界
 
 - HTML-derived Markdown 保留源文献链接和原有括号、前缀及分隔；使用源 ID、别名与显式弹窗映射解析书目、图表、公式、章节及脚注目标。对象 ID 未在输出中保留时，使用已核实的来源对象地址；缺少目标的空 `#` 控件只保留文字。没有目标关系的数字引用 sentinel 继续渲染为 `<sup>...</sup>`，不把普通数字、年份范围、科学指数或图片 opener `![...]` 当作引用。
+- 目标身份须在 DOM 清理或公式替换前解析。Oxford 表脚注将 `content-id` 映射到相邻的源脚注锚点；Science 使用显式 `data-xml-rid` 解析真实书目 ID。Wiley/IOP 动态书目即使不在静态 DOM 中，也保留源文给出的 fragment 并补全同篇来源 URL；Nature 摘要与正文的根相对链接均补全来源 URL。无可解析目标的脚本控件仅保留文字和上下标。
+- PNAS 的源 `blockquote` 保持块引用结构；源文已有的 pullquote 内容保留。JATS 同一容器内连续的纯 `monospace` 代码段合用一个围栏，保留原字符、提示符、缩进与换行，在说明段、列表或章节边界结束。
+- ACS 同一源 wrapper 的可见表格分段复用分组表格表示，共用表号、题注和表注；跨系数列的模型表达式每组呈现一次，后续列使用原短列名，并保持所有数据与列归属。
+- Frontiers 附件以已有 `anchor_key`、`source_href` 保留身份；共同的章节入口不构成文件去重依据。已有 supplemental-data 查询仅在文件名唯一匹配时使用直链，下载后使用本地路径；无文件入口时分别保留文件名与共同来源入口，列表并入原补充章节。
 - 边界说明：
   - 这条规则不尝试修复 publisher 源 HTML 里语义已经损坏的 citation range；它只约束共享 Markdown normalize 层不能制造新的坏标点或破坏图片块。
   - 括号引用识别的 160 字符上限用于避免跨长段误吞普通括号内容。
@@ -266,7 +270,7 @@ arXiv 旧版单个 `ltx_personname` 内可以包含多个逗号分隔姓名及�
 - 如果违反，用户只会看到笼统的 `asset_download_failure`，看不出是 full-size 被拦截、preview 可接受、supplementary 失败，还是图片真的缺失。
 - 代表性 HTML / XML：
   - [`../tests/fixtures/golden_criteria/_scenarios/asset_download_diagnostics/article_payload.json`](../tests/fixtures/golden_criteria/_scenarios/asset_download_diagnostics/article_payload.json)
-  - `_scenarios/asset_download_diagnostics` 锁住 MCP / model payload 的成功下载诊断字段；它不是 DOI 级真实 replay。
+  - `_scenarios/asset_download_diagnostics` 锁住 CLI / model payload 的成功下载诊断字段；它不是 DOI 级真实 replay。
 - 边界说明：
   - 本规则只要求诊断字段不丢失，不要求所有 provider 使用同一种远端下载实现。
   - Springer/Nature 的 `media.springernature.com/lwNN/springer-static/...` 与对应 `/full/...` 是同一远端对象的尺寸 rendition；provider 必须复用既有 full-size URL promotion 规则规范化 retry identity。成功的 `/full/...` 本地记录覆盖预览别名后只能进入一次逻辑资产验收，不能让无本地路径的 `lwNN` 别名另计为 `missing_path` 或 `asset_remote_only`；真正没有对应本地记录的远端资产仍按失败处理。
@@ -318,7 +322,7 @@ arXiv 旧版单个 `ltx_personname` 内可以包含多个逗号分隔姓名及�
 - 边界说明：
   - 每个分组独立聚合质量状态；`exact` / `normalized` 成功组不计降级，只有真实失败并退成列表的组才各计一次 `table_fallback_count` / `table_layout_degraded_count`。
   - 某个分组失败不能拖累其它可安全展开的分组；失败组仍须保留全部可读 cell 文本。
-  - 本规则只扩展内部 XML 表格 IR 和渲染，不改变 Article、CLI 或 MCP 的公共数据结构。
+  - 本规则只扩展内部 XML 表格 IR 和渲染，不改变 Article、CLI 或 CLI 的公共数据结构。
 
 <a id="rule-html-list-marker-rendering"></a>
 ### HTML 列表必须只保留一层 Markdown marker
@@ -629,7 +633,7 @@ Springer 的 `Ethics compliance` / `Ethics statement` 若在 DOM 中属于 Metho
 
 - HTML 正文外声明根据当前文章容器与 `#body` 的祖先、兄弟关系收集，保留页面顺序，父子节点只选取一次，并排除导航、推荐与阅读助手。双语摘要按外层摘要容器生成 `heading/text/language/order`，子标题保留在对应摘要文本中；最终文章仅组装一次，摘要段落不计为正文。参考文献 DOI 优先来自条目内 DOI 链接，文本回退使用去除工具链接且保留块边界的节点；表格仅按 DOM 类去除辅助提示，保留真实单元格文字。
 - XML 的 `data-availability`、`conflict-of-interest`、`acknowledgment` 从文章 head/body/tail 按来源顺序统一渲染，已遍历子树不重复输出。文章关键词组合并入 metadata；图资产注册表先于摘要渲染建立，图文摘要保持 `section=abstract` 并在摘要内消费，不进入正文图附录或正文图计数。
-- XML 缺失参考文献 DOI 的网络补全只能在全文和身份验收后执行，模型转换保持无网络副作用。优先复用父论文 Crossref 记录，再查询充分书目的条目，最后用现有 Elsevier Byparr 上下文读取同篇网页参考文献；按可靠 reference key 且无书目冲突，或规范化完整题名、首作者、年份与可用卷页一致的唯一匹配填空。原 XML 条目数量、编号、顺序及已有 DOI 不变，补全来源与依据进入 diagnostics/trace。失败或平台不支持保留 XML，使用请求剩余期限，显式取消照常传播。所有结构规则不以具体 DOI、题名、段落或固定节点编号为条件。
+- XML 参考文献 DOI 只在全文和身份验收后使用 Crossref 补全，模型转换保持无网络副作用。先匹配父论文 Crossref 书目（优先复用会话记录），再按题名查询书目信息充分的期刊条目。父书目的可靠 reference key 必须无书目冲突；书目匹配要求规范化完整题名、首作者、年份与可用卷页一致。仅用唯一匹配填空，保留 XML 引文文本、编号、顺序及已有 DOI，补全来源与依据进入 diagnostics/trace。正常零命中记为 `info`；服务错误或超时且零新增时记为 `unavailable`，全文验收降级。已取得的匹配保留，故障单独记入诊断。补全预算为 15 秒，受请求剩余期限约束，显式取消照常传播。所有结构规则不以具体 DOI、题名、段落或固定节点编号为条件。
 
 - 官方 PDF 的 HTTP 200 不能覆盖授权限制：响应头 `x-els-status` 明确声明 `limited to first page` 时，PDF route 返回 `no_access`，不把同篇首页预览报告为全文；其它 WARNING 或没有该声明的正常 PDF 仍走原有验收。真实输入与回放见 `tests/golden/test_acquired_publisher_inputs.py`。
 
@@ -657,9 +661,9 @@ Springer 的 `Ethics compliance` / `Ethics statement` 若在 DOM 中属于 Metho
   - 它约束的是“行内和 display 数学不能混渲，失败时不能静默丢失”；源 TeX 保留及转换处理见 [源 TeX 保真与 MathML 转换边界](#rule-formula-latex-normalization)。
 
 <a id="rule-elsevier-supplementary-materials"></a>
-### Supplementary data 不进正文，统一收进 `## Supplementary Materials`
+### Supplementary data 的源附录和附件入口
 
-- `Supplementary data` 这类补充材料显示块不能混进正文叙述里，而是要统一落到文末的 `## Supplementary Materials` 区域，并保留基本的标题和说明。
+- XML 明确标为补充材料的附录保留原题名、引介语和附件说明。`asset_profile=all` 展示这些章节及附件。每件附件优先链接已下载文件，缺少本地文件时使用与该 locator 对应的官方对象地址。
 - 代表性 HTML / XML：
   - [`../tests/fixtures/golden_criteria/10.1016_j.ecolind.2024.112140/original.xml`](../tests/fixtures/golden_criteria/10.1016_j.ecolind.2024.112140/original.xml)
   - [`../tests/fixtures/golden_criteria/_scenarios/elsevier_supplementary_display/original.xml`](../tests/fixtures/golden_criteria/_scenarios/elsevier_supplementary_display/original.xml)
@@ -669,7 +673,7 @@ Springer 的 `Ethics compliance` / `Ethics statement` 若在 DOM 中属于 Metho
   - real XML 锁住 `ce:e-component` 主干；两个 scenario XML 分别锁住 supplementary display 的正文排除行为，以及无 display 时已下载 supplementary 文件仍进入 Supplementary Materials。
   - 这条规则不是说 supplementary 资产不能下载或不能暴露给用户。
   - 它约束的是“补充材料不属于正文主体”，不是限制 supplementary 元数据的存在。
-  - 当 `asset_profile='all'` 时，supplementary 应作为独立文件资产下载并落到 `section="supplementary"` / `download_tier="supplementary_file"`；它不属于正文 figure inline 逻辑，也不会进入 MCP inline `ImageContent`。
+  - 当 `asset_profile='all'` 时，supplementary 应作为独立文件资产下载并落到 `section="supplementary"` / `download_tier="supplementary_file"`；它不属于正文 figure inline 逻辑。
 
 <a id="rule-elsevier-appendix-context"></a>
 ### Appendix figure/table 保持 appendix 语境，不因正文交叉引用被提到正文
@@ -834,7 +838,7 @@ PNAS 的 supplementary 资产范围见 [明确附件 scope](#rule-supplementary-
 ### AMS HTML 必须保留完整正文并把图表图片回填原位
 
 - AMS HTML 要从 `#articleBody` / `.container-fulltext-display` 等完整正文容器抽取正文，保留后部 section、Acknowledgments 和 Data availability；正文中的 figure 与 image-only `.tableWrap` 要在原始位置渲染图片块与 caption；MathJax 渲染层旁边的扁平 fallback 文本不能和结构化公式重复出现；display equation 编号只来自源站明确 label 或 AMS `E...` 公式 id，`UE...` 无编号公式不合成 `Equation n.`；AMS 专用 inline renderer 要在正文和 caption 中保留 MathML、上下标和斜体变量，并保守修复上下标后 prose 括注的空格。
-- AMS 默认用 selected-browser 请求 `journals.ametsoc.org/view/...xml`；浏览器 HTML 失败或正文质量门槛不通过时，沿用同一 runtime/storage-state 和页面 seed 尝试 AMS `downloadpdf` PDF fallback。
+- AMS 默认用 selected-browser 请求 `journals.ametsoc.org/view/...xml`；浏览器 HTML 失败或正文质量门槛不通过时，沿用同一 runtime/profile 和页面 seed 尝试 AMS `downloadpdf` PDF fallback。
 - AMS figure 资产候选必须优先使用源 HTML 的 `Download Figure` EPS/TIFF 链接，并保留网页 full-size JPG/PNG 作为回退；PowerPoint 下载项不是图片资产。EPS/TIFF 下载请求必须继承浏览器 UA/Referer，下载成功后应通过图片转换后端转成 PNG 用于 Markdown，本地同时保留原始源文件和转换元数据。
 - 代表性 HTML：
   - [`../tests/fixtures/golden_criteria/10.1175_bams-d-24-0223.1/original.html`](../tests/fixtures/golden_criteria/10.1175_bams-d-24-0223.1/original.html)

@@ -1,14 +1,17 @@
 """Article entitlement stops requests, with local degradation and evidence."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
+
 import pytest
+
 from paper_fetch.models import RenderOptions, article_from_markdown
 from paper_fetch.providers._pdf_fallback import PdfRequestContext, fetch_pdf_over_http
 from paper_fetch.providers._waterfall import WaterfallStep, run_provider_waterfall
 from paper_fetch.providers.base import (
-    ProviderFailure,
     ProviderContent,
+    ProviderFailure,
     RawFulltextPayload,
 )
 from paper_fetch.providers.wiley import WileyClient
@@ -23,7 +26,6 @@ from paper_fetch.service import build_fetch_envelope
 from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
 from tests.support._paper_fetch_support import RecordingTransport, http_response
 from tests.support.reviewed_block_provider_paths import _fetch_through_service
-
 
 DOI = "10.1111/example"
 URL = "https://onlinelibrary.wiley.com/doi/" + DOI
@@ -182,7 +184,7 @@ def test_result_stops_recovery_and_assets_and_keeps_received_metadata(
         "abstract_only" if has_abstract else "metadata_only"
     )
     assert not article.sections
-    assert CONFIRMED_PAYWALL in article.quality.source_trail
+    assert any(event.code == CONFIRMED_PAYWALL for event in article.trace)
     assert "access_gate_detected" in article.quality.flags
     if has_abstract:
         assert article.metadata.abstract == ABSTRACT
@@ -267,16 +269,16 @@ def test_confirmed_http_error_prevents_retry_only_for_article_routes(
     route, body, terminal
 ):
     from paper_fetch.http import (
-        HttpTransport,
         HttpRequestPolicy,
+        HttpTransport,
         provider_request_policy,
     )
-    from tests.support.http_cache import FakeHTTPResponse, build_http_error
+    from tests.support.http_cache import FakeHTTPResponse
 
     transport = HttpTransport(cache_ttl=0, cache_capacity=0)
     perform = mock.Mock(
         side_effect=[
-            build_http_error(URL, status=503, body=body),
+            FakeHTTPResponse(body, URL, status=503),
             FakeHTTPResponse(b"ok", URL),
         ]
     )
@@ -366,7 +368,7 @@ def test_weak_provider_candidate_stops_cross_provider_dispatch(allow_fallback):
             )
 
         if allow_fallback:
-            assert fetch().content_kind == "abstract_only"
+            assert fetch().quality.content_kind == "abstract_only"
         else:
             with pytest.raises(service.PaperFetchFailure) as exc:
                 fetch()
@@ -375,8 +377,7 @@ def test_weak_provider_candidate_stops_cross_provider_dispatch(allow_fallback):
 
 
 def test_browser_candidate_loop_closes_page_before_preparation_or_next_url(tmp_path):
-    from dataclasses import replace
-    from paper_fetch.providers import _playwright_browser
+    from paper_fetch.providers.browser_runtime import html_fetcher
     from tests.support.browser_preflight import _runtime_config
 
     page = mock.Mock(url=URL)
@@ -390,21 +391,20 @@ def test_browser_candidate_loop_closes_page_before_preparation_or_next_url(tmp_p
     context.cookies.return_value = []
     config = replace(
         _runtime_config(tmp_path, provider="wiley", doi=DOI),
-        persist_storage_state=False,
     )
     with (
         mock.patch.object(
-            _playwright_browser, "open_browser_context", return_value=(None, context)
+            html_fetcher, "open_browser_context", return_value=(None, context)
         ),
-        mock.patch.object(_playwright_browser, "_wait_for_browser_html_readiness"),
+        mock.patch.object(html_fetcher, "wait_for_browser_html_readiness"),
         mock.patch.object(
-            _playwright_browser,
+            html_fetcher,
             "_prepare_provider_browser_page",
             side_effect=AssertionError("Page expansion after gate"),
         ) as prepare,
     ):
         with pytest.raises(ProviderFailure) as exc:
-            _playwright_browser.fetch_html_with_playwright(
+            html_fetcher.fetch_browser_html(
                 [URL, URL + "/second"], publisher="wiley", config=config, wait_seconds=0
             )
     assert confirmed_paywall(exc.value)
@@ -438,7 +438,7 @@ def test_independent_asset_access_failure_keeps_readable_body(tmp_path):
     )
     client.download_related_assets.assert_called_once()
     assert result.article.quality.content_kind == "fulltext"
-    assert CONFIRMED_PAYWALL not in result.article.quality.source_trail
+    assert CONFIRMED_PAYWALL not in result.article.trace
     assert "Measured findings" in result.article.to_ai_markdown()
 
 
@@ -460,7 +460,7 @@ def test_assembly_boundary_keeps_abstract_from_extracted_blocks():
             conversion_notes=[],
             availability_diagnostics=diagnostics,
         )
-    assert exc.value.details["received_metadata"]["abstract"] == ABSTRACT
+    assert exc.value.diagnostics.details["received_metadata"]["abstract"] == ABSTRACT
 
 
 @pytest.mark.parametrize("css_class", ["hidden", "d-none", "is-hidden"])
@@ -646,7 +646,6 @@ def test_payload_html_cache_reuses_inputs_but_checks_new_diagnostics():
 def test_payload_html_cache_invalidates_each_detection_input(changed):
     from paper_fetch.quality import access_boundary
     from paper_fetch.runtime import RuntimeContext
-    from dataclasses import replace
 
     payload = RawFulltextPayload(
         provider="wiley",
@@ -701,7 +700,6 @@ def test_response_article_number_cannot_confirm_an_explicit_target_doi():
 
 
 def test_assembly_reuses_body_check_but_observes_mutated_body_and_diagnostics():
-    from dataclasses import replace
     from paper_fetch.quality import access_boundary
     from paper_fetch.runtime import RuntimeContext
 

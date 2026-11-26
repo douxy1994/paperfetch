@@ -4,30 +4,33 @@ Only transport/browser setup and PDF failure are injected; no historical markdow
 or unrelated successful PDF supplies a recoverability claim.
 """
 
-from tests.support.reviewed_block_provider_paths import _fetch_through_service
-from unittest import mock
 import json
+from unittest import mock
 from urllib.parse import unquote
-from paper_fetch.extraction.html._metadata import parse_html_metadata
+
 import pytest
+
+from paper_fetch.extraction.html._metadata import parse_html_metadata
 from paper_fetch.providers import (
-    browser_runtime,
-    springer,
-    annualreviews,
-    pnas,
-    science,
-    wiley,
+    aip,
     ams,
+    annualreviews,
+    browser_runtime,
     iop,
     mdpi,
-    tandf,
-    aip,
     oxfordacademic,
+    pnas,
+    science,
+    springer,
+    tandf,
+    wiley,
 )
 from paper_fetch.providers._pdf_common import PdfFetchFailure
+from paper_fetch.tracing import trace_event
 from tests.block_fixtures import iter_block_samples
 from tests.support._browser_workflow_deps import install_browser_workflow_deps
-
+from tests.support.reviewed_block_provider_paths import _fetch_through_service
+from tests.support.trace import trace_facts
 
 CLIENTS = {
     "aip": aip.AipClient,
@@ -124,18 +127,25 @@ def test_original_rejection_page_obeys_fixed_stop_or_fallback_expectation(
             load_runtime_config=mock.Mock(return_value=runtime),
             ensure_runtime_ready=mock.Mock(),
             fetch_html_with_browser=mock.Mock(return_value=fetched),
-            warm_browser_context=mock.Mock(return_value={}),
+            warm_browser_context=mock.Mock(
+                return_value=browser_runtime.BrowserWarmResult(
+                    seed={},
+                    changed=False,
+                    accepted=False,
+                    status=None,
+                    reason="no_refresh",
+                )
+            ),
             fetch_pdf_with_browser=pdf,
         )
         envelope = _fetch_through_service(client, fixture, metadata)
     article = envelope.article
     assert article is not None
     from paper_fetch.quality.access_boundary import (
-        html_paywall_diagnostics,
         CONFIRMED_PAYWALL,
+        html_paywall_diagnostics,
     )
-
-    from tests.support.subscription_scenarios import BLOCK_PAYWALLS, BLOCK_NOT_PAYWALLS
+    from tests.support.subscription_scenarios import BLOCK_NOT_PAYWALLS, BLOCK_PAYWALLS
 
     assert fixture.doi in BLOCK_PAYWALLS | BLOCK_NOT_PAYWALLS
     expected_gate = fixture.doi in BLOCK_PAYWALLS
@@ -161,15 +171,19 @@ def test_original_rejection_page_obeys_fixed_stop_or_fallback_expectation(
     )
     if expected_gate:
         pdf.assert_not_called()
-        assert f"trace:{CONFIRMED_PAYWALL}" in article.quality.source_trail
+        assert any(event.code == CONFIRMED_PAYWALL for event in article.trace)
         assert article.quality.content_kind in {"abstract_only", "metadata_only"}
         return
     assert pdf.called
     assert any(e.code == "pdf_download_failed" for e in envelope.trace), envelope.trace
     assert article.quality.content_kind in {"abstract_only", "metadata_only"}
-    trail = article.quality.source_trail
-    assert f"fulltext:{fixture.provider}_html_fail" in trail
-    assert f"fulltext:{fixture.provider}_pdf_fallback_ok" not in trail
+    trail = article.trace
+    assert trace_facts(
+        trace_event("fulltext", f"{fixture.provider}_html", "fail")
+    ) in trace_facts(trail)
+    assert trace_facts(
+        trace_event("fulltext", f"{fixture.provider}_pdf_fallback", "ok")
+    ) not in trace_facts(trail)
     assert any(
         "Injected same-article PDF transport failure." in w
         for w in article.quality.warnings
@@ -230,11 +244,12 @@ def test_oxford_original_browser_dom_rejects_then_tries_current_pdf_candidates()
     ]
     assert not envelope.article.quality.has_fulltext
     assert envelope.article.quality.content_kind == "metadata_only"
-    assert "fulltext:oxfordacademic_html_fail" in envelope.article.quality.source_trail
-    assert (
-        "fulltext:oxfordacademic_pdf_fallback_fail"
-        in envelope.article.quality.source_trail
-    )
+    assert trace_facts(
+        trace_event("fulltext", "oxfordacademic_html", "fail")
+    ) in trace_facts(envelope.article.trace)
+    assert trace_facts(
+        trace_event("fulltext", "oxfordacademic_pdf_fallback", "fail")
+    ) in trace_facts(envelope.article.trace)
     assert any(
         "Encountered a challenge or CAPTCHA page" in warning
         for warning in envelope.article.quality.warnings

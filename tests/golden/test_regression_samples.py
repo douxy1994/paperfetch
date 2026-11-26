@@ -1,14 +1,9 @@
 from __future__ import annotations
-from paper_fetch.providers import (
-    springer as springer_provider,
-    science as science_provider,
-    pnas as pnas_provider,
-)
-from paper_fetch.providers.base import ProviderFailure
-from tests.provider_benchmark_samples import WILEY_PDF_FALLBACK_SAMPLE
+
 import unittest
+from dataclasses import replace
+
 from paper_fetch import service as paper_fetch
-from paper_fetch.extraction.html.assets import extract_html_assets
 from paper_fetch.extraction.html._metadata import parse_html_metadata
 from paper_fetch.extraction.html._runtime import (
     clean_markdown,
@@ -16,9 +11,19 @@ from paper_fetch.extraction.html._runtime import (
     extract_html_abstract_blocks,
     extract_html_section_hints,
 )
+from paper_fetch.extraction.html.assets import extract_html_assets
 from paper_fetch.http import HttpTransport, RequestFailure
 from paper_fetch.models import article_from_markdown
 from paper_fetch.providers import elsevier as elsevier_provider
+from paper_fetch.providers import (
+    pnas as pnas_provider,
+)
+from paper_fetch.providers import (
+    science as science_provider,
+)
+from paper_fetch.providers import (
+    springer as springer_provider,
+)
 from paper_fetch.providers import tandf as tandf_provider
 from paper_fetch.providers import wiley as wiley_provider
 from paper_fetch.providers.atypon_browser_workflow import (
@@ -26,16 +31,21 @@ from paper_fetch.providers.atypon_browser_workflow import (
 )
 from paper_fetch.providers.base import (
     ProviderContent,
+    ProviderFailure,
     RawFulltextPayload,
 )
-from paper_fetch.tracing import trace_from_markers
+from paper_fetch.tracing import trace_event
+from tests.paths import FIXTURE_DIR
 from tests.provider_benchmark_samples import (
+    WILEY_PDF_FALLBACK_SAMPLE,
     provider_benchmark_sample,
 )
-from tests.paths import FIXTURE_DIR
+from tests.support._paper_fetch_support import FixtureProvider
+from tests.support.trace import trace_facts
+from tests.support.transport import RecordedStreamTransport
 
 
-class FixtureTransport(HttpTransport):
+class FixtureTransport(RecordedStreamTransport, HttpTransport):
     def __init__(self, responses):
         self.responses = responses
 
@@ -63,48 +73,6 @@ class FixtureTransport(HttpTransport):
             "body": body,
             "url": response_url,
         }
-
-
-class ProviderStub:
-    def __init__(
-        self, metadata=None, raw_payload=None, raw_error=None, article_factory=None
-    ):
-        self._metadata = metadata
-        self._raw_payload = raw_payload
-        self._raw_error = raw_error
-        self._article_factory = article_factory
-
-    def fetch_metadata(self, query):
-        if isinstance(self._metadata, Exception):
-            raise self._metadata
-        return self._metadata
-
-    def fetch_raw_fulltext(self, doi, metadata, *, context=None):
-        del context
-        if self._raw_error:
-            raise self._raw_error
-        return self._raw_payload
-
-    def to_article_model(
-        self,
-        metadata,
-        raw_payload,
-        *,
-        downloaded_assets=None,
-        asset_failures=None,
-        context=None,
-    ):
-        del context
-        if self._article_factory is None:
-            raise AssertionError(
-                "article_factory must be provided for raw full-text tests."
-            )
-        return self._article_factory(
-            metadata,
-            raw_payload,
-            downloaded_assets=downloaded_assets,
-            asset_failures=asset_failures,
-        )
 
 
 def fetch_article(query: str, **kwargs):
@@ -271,6 +239,7 @@ class RegressionSampleTests(unittest.TestCase):
         )
         if "source_fixture" in case:
             from bs4 import BeautifulSoup
+
             from tests.support.reviewed_publisher_content import _words
 
             source = BeautifulSoup(
@@ -306,20 +275,22 @@ class RegressionSampleTests(unittest.TestCase):
         )
         raw_payload = RawFulltextPayload(
             provider="wiley",
-            source_url=landing_url,
-            content_type="text/html",
-            body=html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=landing_url,
+                    content_type="text/html",
+                    body=html.encode("utf-8"),
+                    markdown_text=markdown,
+                    merged_metadata=dict(metadata),
+                    diagnostics={"extraction": info},
+                ),
                 source_url=landing_url,
                 content_type="text/html",
                 body=html.encode("utf-8"),
-                markdown_text=markdown,
-                merged_metadata=dict(metadata),
-                diagnostics={"extraction": info},
+                merged_metadata=metadata,
             ),
-            trace=trace_from_markers(["fulltext:wiley_html_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "wiley_html", "ok")],
         )
         return wiley_provider.WileyClient(HttpTransport(), {}).to_article_model(
             metadata, raw_payload
@@ -343,20 +314,22 @@ class RegressionSampleTests(unittest.TestCase):
         )
         raw_payload = RawFulltextPayload(
             provider="tandf",
-            source_url=landing_url,
-            content_type="text/html",
-            body=html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=landing_url,
+                    content_type="text/html",
+                    body=html.encode("utf-8"),
+                    markdown_text=markdown,
+                    merged_metadata=dict(metadata),
+                    diagnostics={"extraction": info},
+                ),
                 source_url=landing_url,
                 content_type="text/html",
                 body=html.encode("utf-8"),
-                markdown_text=markdown,
-                merged_metadata=dict(metadata),
-                diagnostics={"extraction": info},
+                merged_metadata=metadata,
             ),
-            trace=trace_from_markers(["fulltext:tandf_html_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "tandf_html", "ok")],
         )
         return client.to_article_model(metadata, raw_payload)
 
@@ -384,11 +357,14 @@ class RegressionSampleTests(unittest.TestCase):
         }
         raw_payload = RawFulltextPayload(
             provider="elsevier",
-            source_url=landing_url,
-            content_type="application/xml",
-            body=read_fixture_bytes(fixture_name),
-            trace=trace_from_markers(["fulltext:elsevier_xml_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "elsevier_xml", "ok")],
+            content=ProviderContent(
+                route_kind="raw",
+                source_url=landing_url,
+                content_type="application/xml",
+                body=read_fixture_bytes(fixture_name),
+                merged_metadata=metadata,
+            ),
         )
         return elsevier_provider.ElsevierClient(HttpTransport(), {}).to_article_model(
             metadata, raw_payload
@@ -403,7 +379,7 @@ class RegressionSampleTests(unittest.TestCase):
         raw_payload: RawFulltextPayload,
         provider_client,
     ):
-        replay_provider = ProviderStub(
+        replay_provider = FixtureProvider(
             metadata=metadata,
             raw_payload=raw_payload,
             article_factory=provider_client.to_article_model,
@@ -426,7 +402,7 @@ class RegressionSampleTests(unittest.TestCase):
                 context=paper_fetch.RuntimeContext(
                     clients={
                         provider_name: replay_provider,
-                        "crossref": ProviderStub(metadata=metadata),
+                        "crossref": FixtureProvider(metadata=metadata),
                     }
                 ),
             )
@@ -445,6 +421,7 @@ class RegressionSampleTests(unittest.TestCase):
         self,
     ) -> None:
         from bs4 import BeautifulSoup
+
         from tests.support.reviewed_publisher_content import _words
 
         article = self._build_elsevier_bilingual_fixture_article()
@@ -476,7 +453,19 @@ class RegressionSampleTests(unittest.TestCase):
                 direct_heading.decompose()
             expected.append(
                 (
-                    heading.get_text(" ", strip=True) if heading else "Abstract",
+                    heading.get_text(" ", strip=True)
+                    if heading
+                    else (
+                        "Resumen"
+                        if abstract.get(
+                            "xml:lang",
+                            abstract.find_parent(attrs={"xml:lang": True}).get(
+                                "xml:lang"
+                            ),
+                        )
+                        == "es"
+                        else "Abstract"
+                    ),
                     _words(clone.get_text("", strip=False)),
                 )
             )
@@ -583,7 +572,7 @@ class RegressionSampleTests(unittest.TestCase):
                                 "springer": springer_provider.SpringerClient(
                                     transport, {}
                                 ),
-                                "crossref": ProviderStub(metadata=metadata),
+                                "crossref": FixtureProvider(metadata=metadata),
                             },
                             transport=transport,
                         ),
@@ -593,7 +582,8 @@ class RegressionSampleTests(unittest.TestCase):
                     self.assertEqual(article.metadata.title, sample["title"])
                     self.assertTrue(article.quality.has_fulltext)
                     self.assertIn(
-                        "fulltext:springer_html_ok", article.quality.source_trail
+                        trace_facts(trace_event("fulltext", "springer_html", "ok")),
+                        trace_facts(article.trace),
                     )
         finally:
             paper_fetch.resolve_paper = original_resolve
@@ -606,7 +596,9 @@ class RegressionSampleTests(unittest.TestCase):
             "doi": sample.doi,
             "title": sample.title,
             "journal_title": "Remote Sensing of Environment",
-            "published": "2025-01-01",
+            "publication_dates": [
+                {"kind": "unspecified", "value": "2025-01-01", "source": "test"}
+            ],
             "landing_page_url": sample.landing_url,
             "authors": [],
             "fulltext_links": [],
@@ -615,14 +607,17 @@ class RegressionSampleTests(unittest.TestCase):
         xml_body = read_fixture_bytes(sample.fixture_name)
         raw_payload = RawFulltextPayload(
             provider="elsevier",
-            source_url="https://api.elsevier.com/content/article/doi/10.1016%2Fj.rse.2025.114648?view=FULL",
-            content_type="text/xml",
-            body=xml_body,
+            content=ProviderContent(
+                route_kind="raw",
+                source_url="https://api.elsevier.com/content/article/doi/10.1016%2Fj.rse.2025.114648?view=FULL",
+                content_type="text/xml",
+                body=xml_body,
+            ),
         )
         real_elsevier_client = elsevier_provider.ElsevierClient(
             FixtureTransport({}), {}
         )
-        replay_provider = ProviderStub(
+        replay_provider = FixtureProvider(
             metadata=metadata,
             raw_payload=raw_payload,
             article_factory=real_elsevier_client.to_article_model,
@@ -647,7 +642,7 @@ class RegressionSampleTests(unittest.TestCase):
                 context=paper_fetch.RuntimeContext(
                     clients={
                         "elsevier": replay_provider,
-                        "crossref": ProviderStub(metadata=metadata),
+                        "crossref": FixtureProvider(metadata=metadata),
                     }
                 ),
             )
@@ -689,7 +684,9 @@ class RegressionSampleTests(unittest.TestCase):
             "doi": SCIENCE_SAMPLE.doi,
             "title": SCIENCE_SAMPLE.title,
             "journal_title": "Science",
-            "published": "2026-01-01",
+            "publication_dates": [
+                {"kind": "unspecified", "value": "2026-01-01", "source": "test"}
+            ],
             "landing_page_url": SCIENCE_SAMPLE.landing_url,
             "authors": [],
             "fulltext_links": [],
@@ -697,17 +694,19 @@ class RegressionSampleTests(unittest.TestCase):
         }
         raw_payload = RawFulltextPayload(
             provider="science",
-            source_url=SCIENCE_SAMPLE.landing_url,
-            content_type="text/html",
-            body=science_html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=SCIENCE_SAMPLE.landing_url,
+                    content_type="text/html",
+                    body=science_html.encode("utf-8"),
+                    markdown_text=markdown_text,
+                ),
                 source_url=SCIENCE_SAMPLE.landing_url,
                 content_type="text/html",
                 body=science_html.encode("utf-8"),
-                markdown_text=markdown_text,
             ),
-            trace=trace_from_markers(["fulltext:science_html_ok"]),
+            trace=[trace_event("fulltext", "science_html", "ok")],
         )
 
         article = self._fetch_replayed_provider_article(
@@ -721,12 +720,15 @@ class RegressionSampleTests(unittest.TestCase):
         self.assertTrue(
             SCIENCE_SAMPLE.accepts_live_result(
                 source=article.source,
-                source_trail=article.quality.source_trail,
+                events=article.trace,
             )
         )
         self.assertEqual(article.metadata.title, SCIENCE_SAMPLE.title)
         self.assertTrue(article.quality.has_fulltext)
-        self.assertIn("fulltext:science_html_ok", article.quality.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "science_html", "ok")),
+            trace_facts(article.trace),
+        )
         markdown = article.to_ai_markdown(max_tokens=16000)
         self.assertIn("![Figure 1](", markdown)
         self.assertIn("**Figure 1.**", markdown)
@@ -741,7 +743,9 @@ class RegressionSampleTests(unittest.TestCase):
             "doi": WILEY_SAMPLE.doi,
             "title": WILEY_SAMPLE.title,
             "journal_title": "Global Change Biology",
-            "published": "2022-12-01",
+            "publication_dates": [
+                {"kind": "unspecified", "value": "2022-12-01", "source": "test"}
+            ],
             "landing_page_url": WILEY_SAMPLE.landing_url,
             "authors": [],
             "fulltext_links": [],
@@ -755,20 +759,22 @@ class RegressionSampleTests(unittest.TestCase):
         )
         raw_payload = RawFulltextPayload(
             provider="wiley",
-            source_url=WILEY_SAMPLE.landing_url,
-            content_type="text/html",
-            body=wiley_html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=WILEY_SAMPLE.landing_url,
+                    content_type="text/html",
+                    body=wiley_html.encode("utf-8"),
+                    markdown_text=markdown_text,
+                    merged_metadata=dict(metadata),
+                    diagnostics={"extraction": extraction_info},
+                ),
                 source_url=WILEY_SAMPLE.landing_url,
                 content_type="text/html",
                 body=wiley_html.encode("utf-8"),
-                markdown_text=markdown_text,
-                merged_metadata=dict(metadata),
-                diagnostics={"extraction": extraction_info},
+                merged_metadata=metadata,
             ),
-            trace=trace_from_markers(["fulltext:wiley_html_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "wiley_html", "ok")],
         )
 
         article = self._fetch_replayed_provider_article(
@@ -782,13 +788,16 @@ class RegressionSampleTests(unittest.TestCase):
         self.assertTrue(
             WILEY_SAMPLE.accepts_live_result(
                 source=article.source,
-                source_trail=article.quality.source_trail,
+                events=article.trace,
             )
         )
         self.assertEqual(article.metadata.title, WILEY_SAMPLE.title)
         self.assertTrue(article.quality.has_fulltext)
         self.assertTrue(article.metadata.abstract)
-        self.assertIn("fulltext:wiley_html_ok", article.quality.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "wiley_html", "ok")),
+            trace_facts(article.trace),
+        )
         markdown = article.to_ai_markdown(max_tokens=16000)
         self.assertIn("## Abstract", markdown)
         self.assertIn(
@@ -816,7 +825,9 @@ class RegressionSampleTests(unittest.TestCase):
             "doi": WILEY_PDF_FALLBACK_SAMPLE.doi,
             "title": WILEY_PDF_FALLBACK_SAMPLE.title,
             "journal_title": "Cancer Science",
-            "published": "2024-01-01",
+            "publication_dates": [
+                {"kind": "unspecified", "value": "2024-01-01", "source": "test"}
+            ],
             "landing_page_url": WILEY_PDF_FALLBACK_SAMPLE.landing_url,
             "authors": [],
             "fulltext_links": [],
@@ -824,24 +835,24 @@ class RegressionSampleTests(unittest.TestCase):
         }
         raw_payload = RawFulltextPayload(
             provider="wiley",
-            source_url=f"https://api.wiley.com/onlinelibrary/tdm/v1/articles/{WILEY_PDF_FALLBACK_SAMPLE.doi}",
-            content_type="application/pdf",
-            body=b"%PDF-1.4\n",
-            content=ProviderContent(
-                route_kind="pdf_fallback",
+            content=replace(
+                ProviderContent(
+                    route_kind="pdf_fallback",
+                    source_url=f"https://api.wiley.com/onlinelibrary/tdm/v1/articles/{WILEY_PDF_FALLBACK_SAMPLE.doi}",
+                    content_type="application/pdf",
+                    body=b"%PDF-1.4\n",
+                    markdown_text=markdown_text,
+                ),
                 source_url=f"https://api.wiley.com/onlinelibrary/tdm/v1/articles/{WILEY_PDF_FALLBACK_SAMPLE.doi}",
                 content_type="application/pdf",
                 body=b"%PDF-1.4\n",
-                markdown_text=markdown_text,
+                needs_local_copy=True,
             ),
-            trace=trace_from_markers(
-                [
-                    "fulltext:wiley_html_fail",
-                    "fulltext:wiley_pdf_api_ok",
-                    "fulltext:wiley_pdf_fallback_ok",
-                ]
-            ),
-            needs_local_copy=True,
+            trace=[
+                trace_event("fulltext", "wiley_html", "fail"),
+                trace_event("fulltext", "wiley_pdf_api", "ok"),
+                trace_event("fulltext", "wiley_pdf_fallback", "ok"),
+            ],
         )
 
         article = self._fetch_replayed_provider_article(
@@ -855,13 +866,19 @@ class RegressionSampleTests(unittest.TestCase):
         self.assertTrue(
             WILEY_PDF_FALLBACK_SAMPLE.accepts_live_result(
                 source=article.source,
-                source_trail=article.quality.source_trail,
+                events=article.trace,
             )
         )
         self.assertEqual(article.metadata.title, WILEY_PDF_FALLBACK_SAMPLE.title)
         self.assertTrue(article.quality.has_fulltext)
-        self.assertIn("fulltext:wiley_pdf_api_ok", article.quality.source_trail)
-        self.assertIn("fulltext:wiley_pdf_fallback_ok", article.quality.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "wiley_pdf_api", "ok")),
+            trace_facts(article.trace),
+        )
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "wiley_pdf_fallback", "ok")),
+            trace_facts(article.trace),
+        )
 
     def test_paper_fetch_uses_pnas_replay_fixture_for_positive_sample(self) -> None:
         pnas_html = read_fixture_text(PNAS_SAMPLE.fixture_name)
@@ -871,7 +888,9 @@ class RegressionSampleTests(unittest.TestCase):
             "doi": PNAS_SAMPLE.doi,
             "title": PNAS_SAMPLE.title,
             "journal_title": "Proceedings of the National Academy of Sciences",
-            "published": "2024-11-12",
+            "publication_dates": [
+                {"kind": "unspecified", "value": "2024-11-12", "source": "test"}
+            ],
             "landing_page_url": PNAS_SAMPLE.landing_url,
             "authors": [],
             "fulltext_links": [],
@@ -885,20 +904,22 @@ class RegressionSampleTests(unittest.TestCase):
         )
         raw_payload = RawFulltextPayload(
             provider="pnas",
-            source_url=PNAS_SAMPLE.landing_url,
-            content_type="text/html",
-            body=pnas_html.encode("utf-8"),
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url=PNAS_SAMPLE.landing_url,
+                    content_type="text/html",
+                    body=pnas_html.encode("utf-8"),
+                    markdown_text=markdown_text,
+                    merged_metadata=dict(metadata),
+                    diagnostics={"extraction": extraction_info},
+                ),
                 source_url=PNAS_SAMPLE.landing_url,
                 content_type="text/html",
                 body=pnas_html.encode("utf-8"),
-                markdown_text=markdown_text,
-                merged_metadata=dict(metadata),
-                diagnostics={"extraction": extraction_info},
+                merged_metadata=metadata,
             ),
-            trace=trace_from_markers(["fulltext:pnas_html_ok"]),
-            merged_metadata=metadata,
+            trace=[trace_event("fulltext", "pnas_html", "ok")],
         )
 
         article = self._fetch_replayed_provider_article(
@@ -912,12 +933,15 @@ class RegressionSampleTests(unittest.TestCase):
         self.assertTrue(
             PNAS_SAMPLE.accepts_live_result(
                 source=article.source,
-                source_trail=article.quality.source_trail,
+                events=article.trace,
             )
         )
         self.assertEqual(article.metadata.title, PNAS_SAMPLE.title)
         self.assertTrue(article.quality.has_fulltext)
-        self.assertIn("fulltext:pnas_html_ok", article.quality.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "pnas_html", "ok")),
+            trace_facts(article.trace),
+        )
         markdown = article.to_ai_markdown(max_tokens=16000)
         self.assertTrue(article.metadata.abstract)
         self.assertIn("## Significance", markdown)
@@ -942,7 +966,9 @@ class RegressionSampleTests(unittest.TestCase):
             "doi": doi,
             "title": "Regression fixture for unavailable Elsevier full text",
             "journal_title": "Solar Energy",
-            "published": "2024-01-01",
+            "publication_dates": [
+                {"kind": "unspecified", "value": "2024-01-01", "source": "test"}
+            ],
             "landing_page_url": landing_url,
             "authors": [],
             "abstract": "Metadata-only fallback for a DOI whose official Elsevier full text returned 404.",
@@ -972,14 +998,14 @@ class RegressionSampleTests(unittest.TestCase):
                 strategy=paper_fetch.FetchStrategy(),
                 context=paper_fetch.RuntimeContext(
                     clients={
-                        "elsevier": ProviderStub(
+                        "elsevier": FixtureProvider(
                             metadata=ProviderFailure(
                                 "not_supported",
                                 "Regression fixture omits official metadata.",
                             ),
                             raw_error=not_found_error,
                         ),
-                        "crossref": ProviderStub(metadata=metadata),
+                        "crossref": FixtureProvider(metadata=metadata),
                     }
                 ),
             )

@@ -1,8 +1,10 @@
 from __future__ import annotations
+
 import csv
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+
 import pytest
 from scripts.generate_offline_evidence import generate_evidence
 
@@ -31,7 +33,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     staging = tmp_path / "staging"
     site_packages = staging / "runtime" / "Lib" / "site-packages"
     _install_fake_distribution(site_packages, "paper-fetch-skill", "5.6.0")
-    _install_fake_distribution(site_packages, "camoufox", "0.5.7")
+    _install_fake_distribution(site_packages, "invisible-playwright", "0.58.0")
+    _install_fake_distribution(site_packages, "invisible-core", "68.80.0")
 
     formula_package = staging / "formula-tools" / "node_modules" / "mathml-to-latex"
     formula_package.mkdir(parents=True)
@@ -60,13 +63,13 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
                 "target": {
                     "platform": "windows",
                     "arch": "x86_64",
-                    "python_tag": "cp313",
+                    "python_tag": "cp314",
                     "embedded_runtime": {
                         "implementation": "CPython",
-                        "version": "3.13.13",
+                        "version": "3.14.10",
                         "architecture": "x86_64",
-                        "archive": "python-3.13.13-embed-amd64.zip",
-                        "url": "https://www.python.org/ftp/python/3.13.13/python-3.13.13-embed-amd64.zip",
+                        "archive": "python-3.14.10-embed-amd64.zip",
+                        "url": "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip",
                         "expected_sha256": expected,
                         "actual_sha256": expected,
                     },
@@ -111,7 +114,7 @@ def test_embedded_runtime_digest_mismatch_fails_closed(tmp_path: Path) -> None:
             site_packages=site_packages,
             offline_manifest_path=offline_manifest,
             output_dir=staging,
-            target="windows-x86_64-cp313",
+            target="windows-x86_64-cp314",
             cyclonedx_python=sys.executable,
         )
     assert not (staging / "dependency-manifest.json").exists()
@@ -133,7 +136,7 @@ def test_setup_component_digest_mismatch_fails_closed(tmp_path: Path) -> None:
             site_packages=site_packages,
             offline_manifest_path=offline_manifest,
             output_dir=staging,
-            target="windows-x86_64-cp313",
+            target="windows-x86_64-cp314",
             cyclonedx_python=sys.executable,
         )
 
@@ -155,7 +158,7 @@ def test_evidence_rejects_symlinked_python_distribution_file(tmp_path: Path) -> 
             site_packages=site_packages,
             offline_manifest_path=offline_manifest,
             output_dir=staging,
-            target="windows-x86_64-cp313",
+            target="windows-x86_64-cp314",
             cyclonedx_python=sys.executable,
         )
 
@@ -175,6 +178,6 @@ def test_evidence_rejects_symlinked_native_payload(tmp_path: Path) -> None:
             site_packages=site_packages,
             offline_manifest_path=offline_manifest,
             output_dir=staging,
-            target="windows-x86_64-cp313",
+            target="windows-x86_64-cp314",
             cyclonedx_python=sys.executable,
         )

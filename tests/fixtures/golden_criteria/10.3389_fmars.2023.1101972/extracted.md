@@ -3,7 +3,7 @@ title: "Ocean acidification and warming modify stimulatory benthos effects on se
 authors: "Ellen Vlaminck, Tom Moens, Ulrike Braeckman, Carl Van Colen"
 journal: "Frontiers in Marine Science"
 doi: "10.3389/fmars.2023.1101972"
-published: "20 02 2023"
+publication_dates: [{"kind": "online", "value": "2023-02-20", "source": "jats:pub-date:epub"}, {"kind": "collection", "value": "2023", "source": "jats:pub-date:collection"}]
 source: "frontiers_xml"
 has_fulltext: true
 content_kind: "fulltext"
@@ -216,9 +216,7 @@ The authors declare that the research was conducted in the absence of any commer
 
 The Supplementary Material for this article can be found online at: [https://www.frontiersin.org/articles/10.3389/fmars.2023.1101972/full#supplementary-material](https://www.frontiersin.org/articles/10.3389/fmars.2023.1101972/full#supplementary-material)
 
-## Supplementary Materials
-
-- [Supplementary material (Table_1.docx)](https://www.frontiersin.org/journals/marine-science/articles/10.3389/fmars.2023.1101972/full#supplementary-material)
+- [Table_1.docx](https://public-pages-files-2025.frontiersin.org/articles/1101972/file/Table_1.DOCX/1101972_supplementary-materials_tables_1_docx/1)
 
 ## References (74 total, showing 74)
 

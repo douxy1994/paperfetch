@@ -1,24 +1,27 @@
 from __future__ import annotations
+
 import base64
 import json
 import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+
+from paper_fetch.extraction.html import assets as html_assets
+from paper_fetch.extraction.html.assets import download as asset_impl
 from paper_fetch.http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
     RequestFailure,
 )
-from paper_fetch.extraction.html import assets as html_assets
-from paper_fetch.extraction.html.assets import download as asset_impl
 from paper_fetch.providers import browser_runtime, browser_workflow
+from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
 from paper_fetch.providers.browser_workflow import fetchers as browser_fetchers
 from paper_fetch.providers.browser_workflow.fetchers import context as fetcher_context
 from paper_fetch.providers.browser_workflow.fetchers import image as image_fetcher
-from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
 from paper_fetch.providers.crossref import CrossrefClient
 from paper_fetch.providers.elsevier import (
     ElsevierClient,
@@ -28,9 +31,11 @@ from paper_fetch.providers.elsevier import (
 from paper_fetch.providers.springer import SpringerClient
 from paper_fetch.providers.wiley import WileyClient
 from paper_fetch.runtime import RuntimeContext
-from tests.support._browser_workflow_deps import browser_workflow_deps
+from paper_fetch.tracing import trace_event
 from tests.support._atypon_browser_workflow_provider_support import png_header
+from tests.support._browser_workflow_deps import browser_workflow_deps
 from tests.support._paper_fetch_support import RecordingTransport
+from tests.support.trace import trace_facts
 
 
 class _FakeImagePage:
@@ -184,7 +189,7 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         ):
             payload = client.fetch_raw_fulltext(doi, {})
 
-        self.assertEqual(payload.content_type, "text/xml")
+        self.assertEqual(payload.content.content_type, "text/xml")
         self.assertEqual(transport.calls[0]["headers"]["X-ELS-APIKey"], "secret")
         self.assertNotIn("X-ELS-" + "Insttoken", transport.calls[0]["headers"])
         self.assertNotIn("Authorization", transport.calls[0]["headers"])
@@ -260,7 +265,7 @@ class ProviderRequestOptionsTests(unittest.TestCase):
             doi, {"landing_page_url": "https://www.nature.com/articles/example"}
         )
 
-        self.assertEqual(payload.content_type, "text/html; charset=utf-8")
+        self.assertEqual(payload.content.content_type, "text/html; charset=utf-8")
         self.assertEqual(
             transport.calls[0]["timeout"], DEFAULT_FULLTEXT_TIMEOUT_SECONDS
         )
@@ -315,7 +320,7 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            payload.source_url,
+            payload.content.source_url,
             "https://link.springer.com/article/10.1186/s13059-024-03246-2",
         )
         self.assertEqual(len(transport.calls), 2)
@@ -381,7 +386,7 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         self.assertIsNotNone(payload.content)
         assert payload.content is not None
         self.assertEqual(payload.content.route_kind, "html")
-        self.assertEqual(payload.content_type, "text/html")
+        self.assertEqual(payload.content.content_type, "text/html")
 
     def test_browser_workflow_fast_path_uses_conservative_fallback_after_challenge(
         self,
@@ -457,8 +462,14 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         assert payload.content is not None
         self.assertEqual(payload.content.fetcher, "byparr")
         self.assertIn(
-            "fulltext:wiley_html_ok",
-            [event.marker() for event in payload.trace if event.marker()],
+            trace_facts(trace_event("fulltext", "wiley_html", "ok")),
+            trace_facts(
+                [
+                    trace_event(event.stage, event.component, event.outcome)
+                    for event in payload.trace
+                    if trace_event(event.stage, event.component, event.outcome)
+                ]
+            ),
         )
 
     def test_browser_workflow_preserves_fast_access_gate_when_retry_times_out(
@@ -589,7 +600,7 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         self.assertIsNotNone(payload.content)
         assert payload.content is not None
         self.assertEqual(payload.content.fetcher, "byparr")
-        self.assertEqual(payload.content_type, "text/html")
+        self.assertEqual(payload.content.content_type, "text/html")
 
     def test_html_asset_download_prefers_direct_full_size_url_before_preview(
         self,
@@ -846,6 +857,14 @@ class ProviderRequestOptionsTests(unittest.TestCase):
                         "connection reset by peer",
                         error_category="connection_reset",
                     ),
+                    *[
+                        RequestFailure(
+                            None,
+                            "connection reset by peer",
+                            error_category="connection_reset",
+                        )
+                        for _ in range(2)
+                    ],
                 ],
             }
         )
@@ -866,7 +885,7 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         self.assertEqual(
             result["asset_failures"][0]["error_category"], "connection_reset"
         )
-        self.assertEqual([call["url"] for call in transport.calls], [url, url])
+        self.assertEqual([call["url"] for call in transport.calls], [url] * 4)
 
     def test_elsevier_body_asset_retry_successes_are_appended_in_reference_order(
         self,
@@ -878,9 +897,12 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         transport = RecordingTransport(
             {
                 ("GET", urls[0]): [
-                    RequestFailure(
-                        None, "Network error: timed out", error_category="timeout"
-                    ),
+                    *[
+                        RequestFailure(
+                            None, "Network error: timed out", error_category="timeout"
+                        )
+                        for _ in range(1)
+                    ],
                     {
                         "status_code": 200,
                         "headers": {"content-type": "image/png"},
@@ -895,11 +917,14 @@ class ProviderRequestOptionsTests(unittest.TestCase):
                     "url": urls[1],
                 },
                 ("GET", urls[2]): [
-                    RequestFailure(
-                        None,
-                        "temporary failure in name resolution",
-                        error_category="dns_error",
-                    ),
+                    *[
+                        RequestFailure(
+                            None,
+                            "temporary failure in name resolution",
+                            error_category="dns_error",
+                        )
+                        for _ in range(3)
+                    ],
                     {
                         "status_code": 200,
                         "headers": {"content-type": "image/png"},
@@ -1341,37 +1366,18 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         self.assertEqual(failure["reason"], "canvas_tainted")
         self.assertEqual(failure["canvas_error"], "SecurityError")
 
-    def test_browser_image_document_payload_requires_image_payload(self) -> None:
-        result = browser_runtime.BrowserFetchedHtml(
-            source_url="https://example.test/figure.png",
-            final_url="https://example.test/figure.png",
-            html="<html><title>figure.png (40×30)</title></html>",
-            response_status=200,
-            response_headers={},
-            title="figure.png (40×30)",
-            summary="",
-            browser_context_seed={},
-            screenshot_b64=base64.b64encode(b"fake-screenshot").decode("ascii"),
-        )
-
-        payload = browser_fetchers._browser_image_document_payload(result)
-
-        self.assertIsNone(payload)
-
-    def test_browser_image_document_payload_prefers_browser_exported_pixels(
+    def test_payload_from_browser_image_payload_requires_mapping_and_exported_pixels(
         self,
     ) -> None:
-        result = browser_runtime.BrowserFetchedHtml(
-            source_url="https://example.test/figure.png",
-            final_url="https://example.test/figure.png",
-            html="<html></html>",
-            response_status=200,
-            response_headers={},
-            title="figure.png (40x30)",
-            summary="",
-            browser_context_seed={},
-            screenshot_b64=None,
-            image_payload={
+        self.assertIsNone(
+            image_fetcher._payload_from_browser_image_payload(
+                None,
+                fallback_url="https://example.test/figure.png",
+            )
+        )
+
+        payload = image_fetcher._payload_from_browser_image_payload(
+            {
                 "status": 200,
                 "url": "https://example.test/figure.png",
                 "contentType": "image/png",
@@ -1381,9 +1387,8 @@ class ProviderRequestOptionsTests(unittest.TestCase):
                 "width": 40,
                 "height": 30,
             },
+            fallback_url="https://example.test/figure.png",
         )
-
-        payload = browser_fetchers._browser_image_document_payload(result)
 
         self.assertIsNotNone(payload)
         assert payload is not None
@@ -1391,18 +1396,9 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         self.assertEqual(payload["url"], "https://example.test/figure.png")
         self.assertEqual(payload["dimensions"], {"width": 40, "height": 30})
 
-    def test_browser_image_document_payload_rejects_invalid_payload(self) -> None:
-        result = browser_runtime.BrowserFetchedHtml(
-            source_url="https://example.test/figure.png",
-            final_url="https://example.test/figure.png",
-            html="<html></html>",
-            response_status=200,
-            response_headers={},
-            title="figure.png (40x30)",
-            summary="",
-            browser_context_seed={},
-            screenshot_b64=None,
-            image_payload={
+    def test_payload_from_browser_image_payload_rejects_invalid_payload(self) -> None:
+        payload = image_fetcher._payload_from_browser_image_payload(
+            {
                 "status": 200,
                 "url": "https://example.test/figure.png",
                 "contentType": "text/html",
@@ -1410,25 +1406,15 @@ class ProviderRequestOptionsTests(unittest.TestCase):
                 "width": 40,
                 "height": 30,
             },
+            fallback_url="https://example.test/figure.png",
         )
-
-        payload = browser_fetchers._browser_image_document_payload(result)
 
         self.assertIsNone(payload)
 
-    def test_browser_image_document_payload_accepts_svg_payload(self) -> None:
+    def test_payload_from_browser_image_payload_accepts_svg_payload(self) -> None:
         svg_body = b"\xef\xbb\xbf\n<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'></svg>"
-        result = browser_runtime.BrowserFetchedHtml(
-            source_url="https://example.test/figure.svg",
-            final_url="https://example.test/figure.svg",
-            html=svg_body.decode("utf-8-sig"),
-            response_status=200,
-            response_headers={"content-type": "image/svg+xml"},
-            title="figure.svg",
-            summary="",
-            browser_context_seed={},
-            screenshot_b64=None,
-            image_payload={
+        payload = image_fetcher._payload_from_browser_image_payload(
+            {
                 "status": 200,
                 "url": "https://example.test/figure.svg",
                 "contentType": "image/svg+xml",
@@ -1436,9 +1422,8 @@ class ProviderRequestOptionsTests(unittest.TestCase):
                 "width": 0,
                 "height": 0,
             },
+            fallback_url="https://example.test/figure.svg",
         )
-
-        payload = browser_fetchers._browser_image_document_payload(result)
 
         self.assertIsNotNone(payload)
         assert payload is not None
@@ -1446,28 +1431,18 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         self.assertEqual(payload["body"], svg_body)
         self.assertEqual(payload["url"], "https://example.test/figure.svg")
 
-    def test_browser_image_document_payload_rejects_svg_content_type_with_html_body(
+    def test_payload_from_browser_image_payload_rejects_svg_content_type_with_html_body(
         self,
     ) -> None:
-        result = browser_runtime.BrowserFetchedHtml(
-            source_url="https://example.test/figure.svg",
-            final_url="https://example.test/figure.svg",
-            html="<html><title>Just a moment...</title></html>",
-            response_status=403,
-            response_headers={"content-type": "text/html"},
-            title="Just a moment...",
-            summary="",
-            browser_context_seed={},
-            screenshot_b64=None,
-            image_payload={
+        payload = image_fetcher._payload_from_browser_image_payload(
+            {
                 "status": 403,
                 "url": "https://example.test/figure.svg",
                 "contentType": "image/svg+xml",
                 "bodyB64": base64.b64encode(b"<html>challenge</html>").decode("ascii"),
             },
+            fallback_url="https://example.test/figure.svg",
         )
-
-        payload = browser_fetchers._browser_image_document_payload(result)
 
         self.assertIsNone(payload)
 
@@ -2227,33 +2202,35 @@ class ProviderRequestOptionsTests(unittest.TestCase):
         client = SpringerClient(transport, {})
         raw_payload = RawFulltextPayload(
             provider="springer",
-            source_url="https://link.springer.com/article/10.1000/example",
-            content_type="text/html",
-            body=b"<html></html>",
-            content=ProviderContent(
-                route_kind="html",
+            content=replace(
+                ProviderContent(
+                    route_kind="html",
+                    source_url="https://link.springer.com/article/10.1000/example",
+                    content_type="text/html",
+                    body=b"<html></html>",
+                    extracted_assets=[
+                        {
+                            "kind": "figure",
+                            "heading": "Figure 1",
+                            "caption": "Body figure",
+                            "url": figure_url,
+                            "section": "body",
+                        },
+                        {
+                            "kind": "supplementary",
+                            "heading": "Download PDF",
+                            "caption": "",
+                            "url": "https://link.springer.com/content/pdf/10.1000/example.pdf",
+                            "section": "supplementary",
+                        },
+                    ],
+                    merged_metadata={"doi": "10.1000/example"},
+                ),
                 source_url="https://link.springer.com/article/10.1000/example",
                 content_type="text/html",
                 body=b"<html></html>",
-                extracted_assets=[
-                    {
-                        "kind": "figure",
-                        "heading": "Figure 1",
-                        "caption": "Body figure",
-                        "url": figure_url,
-                        "section": "body",
-                    },
-                    {
-                        "kind": "supplementary",
-                        "heading": "Download PDF",
-                        "caption": "",
-                        "url": "https://link.springer.com/content/pdf/10.1000/example.pdf",
-                        "section": "supplementary",
-                    },
-                ],
                 merged_metadata={"doi": "10.1000/example"},
             ),
-            merged_metadata={"doi": "10.1000/example"},
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:

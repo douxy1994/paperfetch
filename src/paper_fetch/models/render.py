@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
-from collections.abc import Mapping
 
 from ..common_patterns import EXTENDED_DATA_FIGURE_LABEL
 from ..markdown.images import render_markdown_image, short_image_alt
@@ -25,9 +25,9 @@ from .markdown import (
     strip_markdown_images,
 )
 from .schema import (
+    ArticleModel,
     Asset,
     AssetProfile,
-    ArticleModel,
     MaxTokensMode,
     Reference,
     RenderContext,
@@ -132,19 +132,11 @@ def resolve_reference_mode(
     return "top10"
 
 
-def resolve_figure_mode(
-    include_figures: str | None, *, asset_profile: AssetProfile
-) -> str:
-    if include_figures is not None:
-        return include_figures
+def resolve_figure_mode(*, asset_profile: AssetProfile) -> str:
     return "captions_only" if asset_profile == "none" else "inline"
 
 
-def resolve_supplementary_mode(
-    include_supplementary: bool | None, *, asset_profile: AssetProfile
-) -> bool:
-    if include_supplementary is not None:
-        return include_supplementary
+def resolve_supplementary_mode(*, asset_profile: AssetProfile) -> bool:
     return asset_profile == "all"
 
 
@@ -158,13 +150,17 @@ def _build_article_header_block(article: ArticleModel) -> RenderedBlock:
         ),
         ("journal", article.metadata.journal),
         ("doi", article.doi),
-        ("published", article.metadata.published),
     )
     for key, value in front_matter_fields:
         normalized_value = normalize_inline_html_text(value)
         if normalized_value:
             normalized_value = normalized_value.replace("\\", "\\\\")
             lines.append(f'{key}: "{normalized_value.replace(chr(34), chr(39))}"')
+    if article.metadata.publication_dates:
+        lines.append(
+            "publication_dates: "
+            + json.dumps(article.metadata.publication_dates, ensure_ascii=False)
+        )
     display_title = (
         normalize_inline_html_text(article.metadata.title) or "Untitled Article"
     )
@@ -199,8 +195,6 @@ def _build_markdown_render_plan(
     article: ArticleModel,
     *,
     include_refs: str | None,
-    include_figures: str | None,
-    include_supplementary: bool | None,
     asset_profile: AssetProfile,
     max_tokens: MaxTokensMode,
 ) -> _MarkdownRenderPlan:
@@ -208,12 +202,9 @@ def _build_markdown_render_plan(
     effective_include_refs = resolve_reference_mode(
         include_refs, full_text_requested=full_text_requested
     )
-    effective_include_figures = resolve_figure_mode(
-        include_figures, asset_profile=asset_profile
-    )
+    effective_include_figures = resolve_figure_mode(asset_profile=asset_profile)
     effective_include_supplementary = resolve_supplementary_mode(
-        include_supplementary,
-        asset_profile=asset_profile,
+        asset_profile=asset_profile
     )
     body_sections = tuple(renderable_body_sections(article.sections))
     # Explicit abstract sections can consist entirely of a graphical abstract.
@@ -234,11 +225,18 @@ def _build_markdown_render_plan(
     )
     supplementary_sections = tuple(
         section
-        for section in article.sections
+        for index, section in enumerate(article.sections)
         if section.kind == "supplementary"
-        and section.text.strip()
         and effective_include_supplementary
         and asset_profile == "all"
+        and (
+            section.text.strip()
+            or (
+                index + 1 < len(article.sections)
+                and article.sections[index + 1].kind == "supplementary"
+                and article.sections[index + 1].level > section.level
+            )
+        )
     )
     remaining_ids = {id(section) for section in remaining_body_sections}
     retained_ids = {
@@ -280,7 +278,6 @@ def _build_markdown_render_plan(
     supplementary_assets = selected_supplementary_assets(
         article.assets,
         asset_profile=asset_profile,
-        include_supplementary=effective_include_supplementary,
     )
     rendered_text = "\n".join(section.text for section in source_ordered_main_sections)
     seen_supplementary = set()
@@ -555,13 +552,17 @@ def rewrite_markdown_asset_links(
         inline_candidates = image_reference_candidates(inline_url)
         if not inline_candidates:
             return image.text
-        for asset, replacement_path, asset_candidates in indexed_assets:
-            if image_references_match(asset_candidates, inline_candidates):
-                return _asset_image_markdown(
-                    asset,
-                    image_alt=image.alt,
-                    replacement_path=replacement_path,
-                )
+        exact = [item for item in indexed_assets if item[2] & inline_candidates]
+        matches = exact or [
+            item
+            for item in indexed_assets
+            if image_references_match(item[2], inline_candidates)
+        ]
+        if matches and len({item[1] for item in matches}) == 1:
+            asset, replacement_path, _ = matches[0]
+            return _asset_image_markdown(
+                asset, image_alt=image.alt, replacement_path=replacement_path
+            )
         return image.text
 
     return replace_markdown_images(markdown_text, replace_image)
@@ -695,16 +696,10 @@ def selected_supplementary_assets(
     assets: list[Asset],
     *,
     asset_profile: AssetProfile,
-    include_supplementary: bool,
 ) -> list[Asset]:
-    if not include_supplementary:
+    if asset_profile != "all":
         return []
-    supplementary_assets = [asset for asset in assets if asset.kind == "supplementary"]
-    if asset_profile == "body":
-        return [asset for asset in supplementary_assets if asset_in_body(asset)]
-    if asset_profile == "none":
-        return []
-    return supplementary_assets
+    return [asset for asset in assets if asset.kind == "supplementary"]
 
 
 def build_rendered_block(

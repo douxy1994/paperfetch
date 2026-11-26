@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from .asset_budget import AssetBudget
 from .artifacts import DEFAULT_ARTIFACT_MODE, ArtifactMode, ArtifactStore
+from .asset_budget import AssetBudget
 from .config import (
     HTTP_PER_HOST_CONCURRENCY_ENV_VAR,
     HTTP_POOL_MAXSIZE_ENV_VAR,
@@ -28,6 +28,7 @@ from .http import (
     HttpTransport,
     RequestCancelledError,
 )
+from .providers.browser_runtime.sessions import BrowserSessions as BrowserSessions
 
 if TYPE_CHECKING:
     from .providers.browser_runtime.preparation import FetchBrowserPreparation
@@ -108,14 +109,6 @@ class SharedRuntimeResources:
 
 
 @dataclass
-class BrowserSessions:
-    """Thread-affine sessions owned by one request, never shared with children."""
-
-    lock: threading.RLock = field(default_factory=threading.RLock)
-    managers: dict[tuple[int, bool, str], Any] = field(default_factory=dict)
-
-
-@dataclass
 class RuntimeContext:
     """Holds runtime dependencies shared across service, workflow, and adapters."""
 
@@ -136,6 +129,8 @@ class RuntimeContext:
     capability_uses: list[dict[str, Any]] = field(default_factory=list)
     request_started_at: float = field(default_factory=time.monotonic)
     deadline_monotonic: float | None = None
+    browser_deadline_monotonic: float | None = None
+    browser_execution_started_at: float | None = None
     _parse_cache_lock: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False
     )
@@ -155,15 +150,6 @@ class RuntimeContext:
         default_factory=BrowserSessions, init=False, repr=False
     )
     _resources: SharedRuntimeResources = field(init=False, repr=False)
-
-    @property
-    def _browser_context_manager_lock(self) -> threading.RLock:
-        return self._browser_sessions.lock
-
-    @property
-    def _camoufox_browser_managers(self) -> dict[tuple[int, bool, str], Any]:
-        return self._browser_sessions.managers
-
     _owns_transport: bool = field(default=False, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _commit_guard: RuntimeCommitGuard = field(init=False, repr=False)
@@ -313,7 +299,7 @@ class RuntimeContext:
         *,
         provider: str,
         backend: str,
-        storage_state_path: Path | str,
+        profile_dir: Path | str,
         content_sha256: str | None = None,
     ) -> None:
         """Record the actual native profile and its current context summary."""
@@ -323,13 +309,13 @@ class RuntimeContext:
         use = BrowserStateCapabilityUse(
             provider=provider,
             backend=backend,
-            storage_state_path=str(Path(storage_state_path).expanduser().resolve()),
+            profile_dir=str(Path(profile_dir).expanduser().resolve()),
             content_sha256=content_sha256,
         )
         record = {
             "provider": use.provider,
             "backend": use.backend,
-            "storage_state_path": use.storage_state_path,
+            "profile_dir": use.profile_dir,
             "content_sha256": (str(content_sha256 or "").strip() or use.content_sha256),
             "used": True,
         }
@@ -337,8 +323,8 @@ class RuntimeContext:
             self.capability_uses[:] = [
                 item
                 for item in self.capability_uses
-                if (item.get("provider"), item.get("storage_state_path"))
-                != (record["provider"], record["storage_state_path"])
+                if (item.get("provider"), item.get("profile_dir"))
+                != (record["provider"], record["profile_dir"])
             ]
             self.capability_uses.append(record)
 
@@ -346,6 +332,34 @@ class RuntimeContext:
         self.refresh_browser_profiles()
         with self._capability_uses_lock:
             return tuple(copy.deepcopy(self.capability_uses))
+
+    def start_browser_budget(self, timeout_seconds: float) -> float:
+        if self.browser_deadline_monotonic is None:
+            self.browser_execution_started_at = time.monotonic()
+            self.browser_deadline_monotonic = self.browser_execution_started_at + max(
+                0, timeout_seconds
+            )
+        return self.browser_deadline_monotonic
+
+    def browser_remaining_seconds(self, maximum: float | None = None) -> float:
+        self.raise_if_cancelled()
+        remaining = (
+            max(0.0, self.browser_deadline_monotonic - time.monotonic())
+            if self.browser_deadline_monotonic is not None
+            else float("inf")
+        )
+        return min(remaining, max(0.0, maximum)) if maximum is not None else remaining
+
+    def admit_browser(self, config: Any) -> Any:
+        return self.new_browser_context_for_runtime_config(config)
+
+    def browser_remaining_timeout_ms(
+        self, maximum_ms: int, *, minimum_ms: int = 1
+    ) -> int:
+        remaining = self.browser_remaining_seconds(maximum_ms / 1000)
+        if remaining <= 0:
+            raise TimeoutError("Browser request deadline exceeded.")
+        return max(minimum_ms, min(maximum_ms, int(remaining * 1000)))
 
     def initialize_deadline(self, timeout_seconds: float) -> float:
         """Initialize the request deadline once from the request start time."""
@@ -392,105 +406,23 @@ class RuntimeContext:
         return max(minimum_ms, min(maximum_ms, int(remaining * 1000)))
 
     def new_browser_context_for_runtime_config(
-        self,
-        config: Any,
-        **context_kwargs: Any,
+        self, config: Any, **context_kwargs: Any
     ) -> Any:
-        """Borrow the publisher's thread-affine persistent context."""
-
-        from .providers.browser_runtime.profile import (
-            profile_path,
+        return self._browser_sessions.new_browser_context_for_runtime_config(
+            config, runtime_context=self, **context_kwargs
         )
 
-        from dataclasses import replace
-
-        config = replace(config, backend="byparr")
-        path = profile_path(config)
-        key = (threading.get_ident(), bool(config.headless), str(path))
-        with self._browser_context_manager_lock:
-            manager = self._camoufox_browser_managers.get(key)
-            if manager is not None and manager.config.provider != config.provider:
-                from .providers.browser_runtime.types import BrowserRuntimeFailure
-
-                raise BrowserRuntimeFailure(
-                    "browser_profile_provider_conflict",
-                    f"Publisher profile {path} belongs to {manager.config.provider}; cannot use it for {config.provider}.",
-                )
-            if manager is not None and (
-                manager.config.backend != config.backend
-                or manager.config.binary_path != config.binary_path
-            ):
-                raise RuntimeError(
-                    f"Conflicting browser executable for native profile: {path}"
-                )
-            if manager is None:
-                # Release the prior publisher before waiting for another directory.
-                # This prevents two requests from holding opposite profile leases.
-                self.close_camoufox_for_current_thread()
-                from .providers.browser_runtime.api import _backend
-
-                manager = _backend(config.backend).create_manager(
-                    config, runtime_context=self
-                )
-                self._camoufox_browser_managers[key] = manager
-        try:
-            return manager.new_context()
-        except BaseException:
-            with self._browser_context_manager_lock:
-                self._camoufox_browser_managers.pop(key, None)
-            manager.close()
-            raise
-
-    def note_browser_json_export(self, path: Path) -> None:
-        for key, manager in list(self._camoufox_browser_managers.items()):
-            if key[0] == threading.get_ident():
-                manager.note_json_export(path)
-
     def refresh_browser_profiles(self) -> None:
-        for key, manager in list(self._camoufox_browser_managers.items()):
-            if key[0] == threading.get_ident():
-                manager.refresh()
+        self._browser_sessions.refresh_browser_profiles()
 
     def browser_profile_diagnostics(self, context: Any) -> dict[str, Any]:
-        for manager in self._camoufox_browser_managers.values():
-            if manager.context is context:
-                return dict(manager.diagnostics)
-        return {}
+        return self._browser_sessions.browser_profile_diagnostics(context)
 
     def close_browser(self) -> None:
-        """Close Camoufox managers owned by this runtime context."""
+        self._browser_sessions.close_browser(self)
 
-        self.close_camoufox_for_current_thread()
-
-    def close_camoufox_for_current_thread(self) -> None:
-        """Close Camoufox managers while still on their owning worker thread."""
-
-        owner_thread_id = threading.get_ident()
-        with self._browser_context_manager_lock:
-            owned_items = [
-                (key, manager)
-                for key, manager in self._camoufox_browser_managers.items()
-                if key[0] == owner_thread_id
-            ]
-            for key, _manager in owned_items:
-                self._camoufox_browser_managers.pop(key, None)
-        seen: set[int] = set()
-        for _key, manager in owned_items:
-            if id(manager) in seen:
-                continue
-            seen.add(id(manager))
-            # Cached figure/seed pages must not survive a publisher switch.
-            for cache_key, value in list(self.session_cache.items()):
-                if (
-                    manager.context is not None
-                    and getattr(value, "context", None) is manager.context
-                ):
-                    close = getattr(value, "close", None)
-                    if callable(close):
-                        with contextlib.suppress(Exception):
-                            close()
-                    self.session_cache.pop(cache_key, None)
-            manager.close()
+    def close_browser_for_current_thread(self) -> None:
+        self._browser_sessions.close_browser_for_current_thread(self)
 
     def close(self) -> None:
         if self._closed:
@@ -498,13 +430,16 @@ class RuntimeContext:
         # Foreign workers retain their session handles until their finally block.
         # Cancelling/fencing is thread-safe; Playwright close is owner-thread only.
         self.close_browser()
-        with self._browser_context_manager_lock:
-            if self._camoufox_browser_managers:
+        with self._browser_sessions.lock:
+            if self._browser_sessions.managers:
                 self.fence_commits()
                 return
         self._closed = True
-        session_values = list(self.session_cache.values())
-        self.session_cache.clear()
+        with self._parse_cache_lock:
+            self.parse_cache.clear()
+        with self._session_cache_lock:
+            session_values = list(self.session_cache.values())
+            self.session_cache.clear()
         seen: set[int] = set()
         for value in session_values:
             close = getattr(value, "close", None)

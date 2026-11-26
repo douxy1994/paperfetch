@@ -3,7 +3,7 @@ title: "Computational Thinking in Rural Education: Evidence of Gains in Problem-
 authors: "Elkin Martínez-Caro, Miguel Garcés-Prettel"
 journal: "IEEE Revista Iberoamericana de Tecnologias del Aprendizaje"
 doi: "10.1109/rita.2026.3668995"
-published: "2026"
+publication_dates: [{"kind": "unspecified", "value": "2026", "source": "ieee:publicationDate"}, {"kind": "unspecified", "value": "2026", "source": "ieee:publicationYear"}]
 source: "ieee_html"
 has_fulltext: true
 content_kind: "fulltext"
@@ -81,7 +81,7 @@ To develop the required task dimension, students practiced sequencing and debugg
 
 Across all three assessed dimensions, students in the experimental group showed sustained improvement. Statistical analysis, based on a repeated-measures mixed model, revealed not only significant effects over time but also clear differences between students who participated in the strategy and those who did not. These gains were consistently strong and educationally meaningful, with partial eta-squared values exceeding.81 across all dimensions, indicating a robust impact of the intervention. As shown in Table I, the most pronounced improvements emerged in the computational concepts dimension.
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett.t1-3668995-large.gif)
+![Table I](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett.t1-3668995-large.gif)
 
 **TABLE I** Pre/Post-Test Outcomes by Dimension and Group
 
@@ -135,13 +135,13 @@ Test de Pensamiento Computacional (Versión 2.0) de Román-González (2016) apli
 
 ![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett1-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett2-3668995-large.gif)
+![Figure 2](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett2-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett3-3668995-large.gif)
+![Figure 3](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett3-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett4-3668995-large.gif)
+![Figure 4](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett4-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett5-3668995-large.gif)
+![Figure 5](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett5-3668995-large.gif)
 
 Instrucciones para los estudiantes: Este cuestionario no es un examen escolar y no afectará sus calificaciones. Su propósito es comprender cómo razonan al resolver problemas lógicos y de programación. Lean cada pregunta con atención y seleccionen la opción que mejor represente su razonamiento. Trabajen individualmente y no consulten a sus compa ñeros.”
 
@@ -153,12 +153,12 @@ Instructions for students:
 
 This questionnaire is not a school exam and will not affect your grades. Its purpose is to understand how you reason when solving logical and programming problems. Read each question carefully and select the option that best represents your reasoning. Work individually and do not consult your classmates
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett6-3668995-large.gif)
+![Figure 6](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett6-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett7-3668995-large.gif)
+![Figure 7](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett7-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett8-3668995-large.gif)
+![Figure 8](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett8-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett9-3668995-large.gif)
+![Figure 9](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett9-3668995-large.gif)
 
-![Figure](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett10-3668995-large.gif)
+![Figure 10](https://ieeexplore.ieee.org/mediastore/IEEE/content/media/6245520/11315891/11417163/prett10-3668995-large.gif)

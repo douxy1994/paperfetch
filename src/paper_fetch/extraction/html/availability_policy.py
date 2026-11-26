@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from collections.abc import Mapping
 
 if TYPE_CHECKING:
     from ...quality.html_signals import (
@@ -53,3 +53,4 @@ class AvailabilityPolicy:
     paywall_body_selector: str = ""
     paywall_paragraph_selector: str = "p"
     paywall_entitlement_signals: tuple[str, ...] = ()
+    paywall_hosts: tuple[str, ...] = ()

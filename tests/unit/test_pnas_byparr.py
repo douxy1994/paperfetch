@@ -1,21 +1,68 @@
 """PNAS backend policy, isolated preparation and static probe boundary contracts."""
 
+import asyncio
 import hashlib
 import io
 import json
-from types import SimpleNamespace
 import zipfile
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from paper_fetch import browser_runtime_policy as policy
 from paper_fetch.providers.base import ProviderFailure
-from paper_fetch.providers.browser_runtime import platforms, selection
+from paper_fetch.providers.browser_runtime import byparr_launcher
 from paper_fetch.providers.browser_runtime import byparr_preparation as prep
 from paper_fetch.providers.browser_runtime.api import load_runtime_config
+from paper_fetch.providers.browser_runtime.backends.byparr import (
+    _dependency_details as _REAL_DEPENDENCY_DETAILS,
+)
 from paper_fetch.providers.browser_runtime.types import (
     BrowserRuntimeConfig,
     BrowserRuntimeFailure,
 )
+
+
+def test_shared_page_waits_for_controller_page_event(monkeypatch):
+    page = object()
+    context = SimpleNamespace(pages=[object()])
+    browser = SimpleNamespace(contexts=[context])
+    waits = []
+
+    async def receive_page_event(delay):
+        waits.append(delay)
+        context.pages.append(page)
+
+    monkeypatch.setattr(byparr_launcher.asyncio, "sleep", receive_page_event)
+    assert (
+        asyncio.run(
+            byparr_launcher._shared_page(browser, {"page_index": 1, "timeout_ms": 1000})
+        )
+        is page
+    )
+    assert waits == [0.01]
+
+
+@pytest.mark.parametrize("deadline", [10.003, 20])
+def test_shared_page_wait_preserves_remaining_operation_budget(monkeypatch, deadline):
+    clock = [10.0]
+    waits = []
+
+    async def receive_no_page_event(delay):
+        waits.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(byparr_launcher.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(byparr_launcher.asyncio, "sleep", receive_no_page_event)
+    with pytest.raises(TimeoutError, match="Shared page identifier"):
+        asyncio.run(
+            byparr_launcher._shared_page(
+                SimpleNamespace(contexts=[]),
+                {"page_index": 0, "timeout_ms": 5, "deadline": deadline},
+            )
+        )
+    assert sum(waits) == pytest.approx(min(deadline - 10, 0.005))
 
 
 @pytest.mark.parametrize(
@@ -29,29 +76,25 @@ from paper_fetch.providers.browser_runtime.types import (
     ],
 )
 def test_auto_backend_is_pnas_only(monkeypatch, system, machine, backend):
-    monkeypatch.setattr(platforms.sys, "platform", system)
-    monkeypatch.setattr(platforms.platform, "machine", lambda: machine)
-    assert selection.selected_backend({}, provider="pnas") == backend
+    monkeypatch.setattr(policy.sys, "platform", system)
+    monkeypatch.setattr(policy.platform, "machine", lambda: machine)
+    assert policy.selected_backend({}, provider="pnas") == backend
     assert (
-        selection.selected_backend(
-            {selection.PNAS_BACKEND_ENV: "byparr"}, provider="wiley"
+        policy.selected_backend(
+            {"PAPER_FETCH_PNAS_BROWSER_BACKEND": "byparr"}, provider="wiley"
         )
         == "byparr"
     )
     assert (
-        selection.selected_backend(
-            {selection.PNAS_BACKEND_ENV: "camoufox"}, provider="pnas"
+        policy.selected_backend(
+            {"PAPER_FETCH_PNAS_BROWSER_BACKEND": "camoufox"}, provider="pnas"
         )
         == "byparr"
     )
 
 
-def test_invalid_and_unsupported_backend_are_configuration_errors(monkeypatch):
-    for value in ("chrome", "binary"):
-        with pytest.raises(ProviderFailure, match="must be"):
-            selection.selected_backend(
-                {selection.PNAS_BACKEND_ENV: value}, provider="pnas"
-            )
+def test_backend_is_fixed_and_ignores_removed_selector():
+    assert policy.selected_backend({}, provider="pnas") == "byparr"
 
 
 def test_byparr_reuses_executable_but_isolates_native_state(monkeypatch, tmp_path):
@@ -73,17 +116,18 @@ def test_byparr_reuses_executable_but_isolates_native_state(monkeypatch, tmp_pat
         doi="10.1073/test",
     )
     assert config.backend == "byparr" and config.headless
-    assert config.binary_path == str(binary) and config.profile_dir is None
-    assert config.user_data_dir.name == "pnas-byparr"
+    assert (
+        config.binary_path == str(binary)
+        and str(config.profile_dir) == "/firefox/profile"
+    )
+    assert config.user_data_dir is None
 
 
-def test_removed_configuration_reports_migration():
-    for env in [
-        {selection.PNAS_BACKEND_ENV: "flaresolverr"},
-        {"PAPER_FETCH_CHROME_BINARY_PATH": "/chrome"},
-    ]:
-        with pytest.raises(ProviderFailure, match="removed.*(use|remove)"):
-            load_runtime_config(env, provider="pnas", doi="10.1073/test")
+def test_configuration_uses_native_profile(tmp_path):
+    config = load_runtime_config(
+        {"PAPER_FETCH_BROWSER_PROFILE_DIR": str(tmp_path)}, provider="pnas", doi="test"
+    )
+    assert config.profile_dir == tmp_path
 
 
 def _archive(entries):
@@ -177,35 +221,30 @@ def test_backend_cache_states_are_isolated(monkeypatch, tmp_path):
     )
 
     env = {"XDG_DATA_HOME": str(tmp_path)}
-    path = (
-        default_provider_user_data_dir(env, provider="pnas", backend="byparr")
-        / "storage-state.json"
-    )
+    path = default_provider_user_data_dir(env, provider="pnas") / "storage-state.json"
     path.parent.mkdir(parents=True)
     path.write_text('{"cookies":[],"origins":[]}')
-    assert capability_scopes_for_query(env, "10.1073/pnas.2406303121")[0].startswith(
-        "credential:"
-    )
-    assert capability_scopes_for_query(
-        {**env, selection.PNAS_BACKEND_ENV: "camoufox"}, "10.1073/pnas.2406303121"
-    ) == ("public",)
+    assert capability_scopes_for_query(env, "10.1073/pnas.2406303121") == ("public",)
+    assert path.read_text() == '{"cookies":[],"origins":[]}'
 
 
 def test_solver_error_survives_candidate_deadline():
-    from paper_fetch.providers._playwright_browser import _candidate_deadline_failure
+    from paper_fetch.providers.browser_runtime.html_fetcher import (
+        _candidate_deadline_failure,
+    )
 
     failure = BrowserRuntimeFailure(
         "byparr_navigation_failed", "Cloudflare denied the request"
     )
-    assert _candidate_deadline_failure(failure, trace={"backend": "byparr"}) is failure
+    assert (
+        _candidate_deadline_failure(failure, trace={"backend": "byparr"}).kind
+        == "browser_connect_timeout"
+    )
     assert failure.message == "Cloudflare denied the request"
 
 
-@pytest.mark.parametrize(
-    "backend,mode", [("byparr", "context_request"), ("camoufox", "page_click")]
-)
+@pytest.mark.parametrize("backend,mode", [("byparr", "page_click")])
 def test_pnas_attachment_mode_uses_its_actual_backend(tmp_path, backend, mode):
-    from dataclasses import replace
     from paper_fetch.providers.pnas import PnasClient
 
     client = PnasClient(object(), {})
@@ -221,7 +260,6 @@ def test_pnas_attachment_mode_uses_its_actual_backend(tmp_path, backend, mode):
         True,
         None,
         backend="byparr",
-        state_mode="json" if backend == "byparr" else "native",
     )
     client._browser_asset_file_fetcher(
         object(),
@@ -237,18 +275,51 @@ def test_pnas_attachment_mode_uses_its_actual_backend(tmp_path, backend, mode):
     assert captured[0]["use_runtime_shared_browser"] is True
 
 
-@pytest.mark.parametrize("version", ["1.57.0", "1.64.0"])
-def test_shared_playwright_version_boundary(monkeypatch, tmp_path, version):
-    from paper_fetch.providers.browser_runtime.backends import byparr
+@pytest.mark.parametrize(
+    "engine,version,accepted",
+    [
+        ("camoufox", "1.57.0", False),
+        ("camoufox", "1.62.0", True),
+        ("camoufox", "1.63.0", False),
+        ("invisible", "1.57.0", False),
+        ("invisible", "1.65.2", True),
+        ("invisible", "2.0.0", False),
+    ],
+)
+def test_shared_playwright_version_boundary(
+    monkeypatch, tmp_path, engine, version, accepted
+):
     import importlib.metadata
+    import importlib.util
 
+    from paper_fetch.providers.browser_runtime import byparr_engine
+    from paper_fetch.providers.browser_runtime.backends import byparr
+
+    monkeypatch.setattr(byparr_engine, "engine_name", lambda: engine)
+    monkeypatch.setattr(byparr, "_dependency_details", _REAL_DEPENDENCY_DETAILS)
     monkeypatch.setattr(
         byparr,
-        "_dependency_details",
-        lambda: {"packages": {"playwright": True, "camoufox": True}},
+        "probe_camoufox_managed_runtime",
+        lambda: SimpleNamespace(
+            installed=False,
+            valid=False,
+            runtime_path=None,
+            state="missing",
+            version=None,
+            message=None,
+        ),
     )
-    monkeypatch.setattr(importlib.metadata, "version", lambda _: version)
-    with pytest.raises(ProviderFailure, match="Playwright >=1.58,<1.63"):
-        byparr.DEFAULT_BYPARR_BACKEND.ensure_runtime_ready(
-            BrowserRuntimeConfig("pnas", "doi", tmp_path, True, None, backend="byparr")
-        )
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
+    versions = {
+        "playwright": version,
+        "camoufox": "0.5.9",
+        "invisible_playwright": "0.58.0",
+        "invisible_core": "68.80.0",
+    }
+    monkeypatch.setattr(importlib.metadata, "version", versions.__getitem__)
+    config = BrowserRuntimeConfig("pnas", "doi", tmp_path, True, None, backend="byparr")
+    if accepted:
+        byparr.DEFAULT_BYPARR_BACKEND.ensure_runtime_ready(config)
+    else:
+        with pytest.raises(ProviderFailure, match="Playwright"):
+            byparr.DEFAULT_BYPARR_BACKEND.ensure_runtime_ready(config)

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
 import unicodedata
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
+
+from paper_fetch.tracing import trace_event
 
 
 def inspect_original(body: bytes, provider: str, doi: str, url: str) -> dict | None:
     expected = doi.casefold()
     if body.startswith(b"%PDF"):
         import pymupdf
+
         from paper_fetch.publisher_identity import extract_doi
 
         with pymupdf.open(stream=body, filetype="pdf") as document:
@@ -239,8 +242,8 @@ def pdf_landing_identity(
 
 def build_verified_source_article(row: dict):
     """Use the selected original rather than an unverified historical default."""
-    from tests.golden_criteria import golden_criteria_sample
     from tests.golden_corpus import build_article_from_fixture
+    from tests.golden_criteria import golden_criteria_sample
     from tests.paths import REPO_ROOT
     from tests.support.acquired_publisher_inputs import CapturedSourceFixture
 
@@ -266,7 +269,6 @@ def build_verified_source_article(row: dict):
     from paper_fetch.providers import _ieee_html, _ieee_metadata
     from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
     from paper_fetch.providers.ieee import IeeeClient
-    from paper_fetch.tracing import trace_from_markers
 
     landing_path = row.get("identity_companion") or row["source"]
     metadata = _ieee_metadata._parse_landing_metadata(
@@ -295,7 +297,7 @@ def build_verified_source_article(row: dict):
             },
             extracted_assets=extraction.extracted_assets,
         ),
-        trace=trace_from_markers(["fulltext:ieee_html_ok"]),
+        trace=[trace_event("fulltext", "ieee_html", "ok")],
     )
     return IeeeClient(HttpTransport(), {}).to_article_model(
         {"doi": row["doi"]}, payload

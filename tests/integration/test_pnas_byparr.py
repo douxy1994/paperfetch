@@ -1,28 +1,26 @@
 """Real shared Camoufox/Byparr lifecycle and local HTTP/browser contracts."""
 
-from dataclasses import replace
 import base64
 import contextlib
 import os
-from pathlib import Path
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 from paper_fetch import offline_byparr
-from paper_fetch.providers.browser_runtime import byparr_manager as managed
-from paper_fetch.providers.browser_runtime import byparr_preparation as prep
+from paper_fetch.browser_runtime_policy import supported_platform
+from paper_fetch.providers.browser_runtime import (
+    byparr_manager as managed,
+)
+from paper_fetch.providers.browser_runtime import (
+    byparr_preparation as prep,
+)
 from paper_fetch.providers.browser_runtime.api import fetch_html_with_browser
 from paper_fetch.providers.browser_runtime.navigation import navigate_page
-from paper_fetch.providers.browser_runtime.platforms import (
-    supported_platform,
-)
-from paper_fetch.providers.browser_runtime.paths import (
-    stage_storage_state,
-    commit_staged_storage_state,
-)
 from paper_fetch.providers.browser_runtime.types import (
     BrowserHtmlFetchOptions,
     BrowserHtmlReadiness,
@@ -30,8 +28,6 @@ from paper_fetch.providers.browser_runtime.types import (
     BrowserRuntimeFailure,
 )
 from paper_fetch.runtime import RuntimeContext
-
-from paper_fetch.providers.browser_runtime.byparr_engine import engine_name
 
 pytestmark = pytest.mark.browser
 
@@ -51,18 +47,11 @@ def _exited(process):
     return not process.is_running() or process.status() == "zombie"
 
 
-@pytest.fixture(
-    params=["auto", "camoufox"] if engine_name() == "invisible" else ["auto"]
-)
-def prepared(monkeypatch, request):
-    if request.param == "camoufox":
-        monkeypatch.setattr(
-            "paper_fetch.providers.browser_runtime.byparr_engine.engine_name",
-            lambda: "camoufox",
-        )
+@pytest.fixture
+def prepared(monkeypatch):
     cache = os.environ.get("PAPER_FETCH_TEST_BYPARR_CACHE")
     if not cache or not supported_platform():
-        pytest.skip("requires preprepared Byparr component and Camoufox")
+        pytest.skip("requires preprepared Byparr component and platform engine")
     cache = Path(cache)
     root, _, identity = prep.runtime_location(cache)
     if (cache / "ready.json").is_file():
@@ -82,8 +71,8 @@ def prepared(monkeypatch, request):
         monkeypatch.delenv("PAPER_FETCH_BROWSER_BINARY_PATH", raising=False)
     else:
         from tests._environment import (
-            PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR,
             PRESERVED_CAMOUFOX_CACHE_HOME_ENV_VAR,
+            PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR,
         )
 
         executable = os.environ.get(PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR)
@@ -93,7 +82,7 @@ def prepared(monkeypatch, request):
         monkeypatch.setenv("XDG_CACHE_HOME", cache_home)
         monkeypatch.setenv("PAPER_FETCH_BROWSER_BINARY_PATH", executable)
         monkeypatch.setattr(
-            "paper_fetch.providers.browser_runtime.camoufox_manager._launch_executable_path",
+            "paper_fetch.providers.browser_runtime.preparation._launch_executable_path",
             lambda _: None if os.sys.platform == "darwin" else executable,
         )
     yield
@@ -244,8 +233,6 @@ def _config(tmp_path, provider="pnas"):
         None,
         user_data_dir=tmp_path / f"{provider}-byparr",
         backend="byparr",
-        state_mode="json",
-        persist_storage_state=False,
     )
 
 
@@ -274,6 +261,14 @@ def test_owned_shared_session_collects_original_asset_bytes_and_cleans_processes
         assert manager.new_context() is context
         assert manager.diagnostics["context_reused"]
         assert result.browser_context_seed["diagnostics"]["browser_backend"] == "byparr"
+        assert (
+            result.browser_context_seed["diagnostics"]["browser_engine"]
+            == manager.diagnostics["engine"]
+        )
+        assert (
+            result.diagnostics["browser_runtime_trace"]["engine"]
+            == manager.diagnostics["engine"]
+        )
         assert "Scientific results" in result.html
         assert calls[0] == "/doi/full/10.1073/pnas.test"
         assert "/" not in calls
@@ -322,11 +317,13 @@ def test_api_ok_does_not_accept_verification_page(
         assert not (tmp_path / "pnas-byparr/storage-state.json").exists()
 
 
-def test_accepted_json_state_restores_in_fresh_owned_camoufox(
+def test_native_profile_restores_persistent_credentials_in_fresh_owned_camoufox(
     prepared, site, monkeypatch, tmp_path
 ):
     base, _, _ = site
-    config = replace(_config(tmp_path), persist_storage_state=True)
+    config = replace(
+        _config(tmp_path),
+    )
     _set_home(monkeypatch, "pnas", "https://www.pnas.org/")
 
     def attach(context):
@@ -353,14 +350,11 @@ def test_accepted_json_state_restores_in_fresh_owned_camoufox(
                     "domain": "www.pnas.org",
                     "path": "/",
                     "secure": True,
+                    "expires": time.time() + 3600,
                 }
             ]
         )
         page.evaluate("localStorage.setItem('entitlement','local-test')")
-        staged, _ = stage_storage_state(
-            context, config, filter_url="https://www.pnas.org/article"
-        )
-        assert commit_staged_storage_state(staged, config)["saved"]
     with RuntimeContext(env={}) as runtime:
         context = runtime.new_browser_context_for_runtime_config(config)
         page = attach(context)
@@ -370,7 +364,7 @@ def test_accepted_json_state_restores_in_fresh_owned_camoufox(
             c["name"] == "auth" and c["value"] == "local-test"
             for c in context.cookies()
         )
-        assert context._paper_fetch_navigator.diagnostics["state_restored"]
+        assert runtime.browser_profile_diagnostics(context)["native_profile_loaded"]
 
 
 def test_cancellation_stops_owned_browser_tree(prepared, site, monkeypatch, tmp_path):
@@ -536,13 +530,13 @@ def test_elsevier_pdf_route_downloads_in_owned_context_without_http_lane(
     prepared, monkeypatch, tmp_path
 ):
     from paper_fetch.providers import _pdf_fallback as pdf
+    from paper_fetch.providers._pdf_common import PdfFetchResult
     from paper_fetch.providers.browser_workflow.pdf_fallback import (
         fetch_seeded_browser_pdf_payload,
     )
     from paper_fetch.providers.browser_workflow.shared import (
         default_browser_workflow_deps,
     )
-    from paper_fetch.providers._pdf_common import PdfFetchResult
 
     home = "https://www.sciencedirect.com/"
     url = home + "science/article/pii/S016819232400090X/pdfft?download=true"
@@ -612,13 +606,14 @@ def test_elsevier_pdf_route_downloads_in_owned_context_without_http_lane(
                 default_browser_workflow_deps(), warm_browser_context=unnecessary_warm
             ),
         )
-        assert result.body == original
+        assert result.content.body == original
         assert runtime.new_browser_context_for_runtime_config(config) is context
         assert context._paper_fetch_navigator.home_url == home
 
 
 def _set_home(monkeypatch, provider, url):
     from dataclasses import replace
+
     from paper_fetch import provider_catalog
 
     catalog = dict(provider_catalog.PROVIDER_CATALOG)
@@ -626,7 +621,7 @@ def _set_home(monkeypatch, provider, url):
     monkeypatch.setattr(provider_catalog, "PROVIDER_CATALOG", catalog)
 
 
-@pytest.mark.parametrize("state_mode", ["native", "json"])
+@pytest.mark.parametrize("state_mode", ["native"])
 def test_shared_context_modes_preserve_state_and_real_responses(
     prepared, site, tmp_path, state_mode
 ):
@@ -634,7 +629,10 @@ def test_shared_context_modes_preserve_state_and_real_responses(
     from paper_fetch.providers.browser_runtime.navigation import context_get
 
     base, assets, calls = site
-    config = replace(_config(tmp_path), provider="wiley", state_mode=state_mode)
+    config = replace(
+        _config(tmp_path),
+        provider="wiley",
+    )
     owner, context = open_browser_context(config)
     try:
         page = context.new_page()
@@ -689,14 +687,15 @@ def test_challenged_get_recovers_once_in_same_context(prepared, site, tmp_path):
         )  # original GET, page GET, automatic redirect, one retry GET
         events = [
             event
-            for item in owner.diagnostics["byparr_navigations"]
+            for item in context._paper_fetch_navigator.diagnostics["byparr_navigations"]
             for event in item["events"]
         ]
         assert any(event["kind"] == "challenge_detected" for event in events)
         assert not any(
             event["kind"] in {"solver_called", "solver_click"} for event in events
         )
-        assert len(owner.browser.contexts) == 1
+        browser = context._paper_fetch_navigator.browser
+        assert browser is context or browser.contexts == [context]
     finally:
         owner.close()
 
@@ -704,8 +703,8 @@ def test_challenged_get_recovers_once_in_same_context(prepared, site, tmp_path):
 def test_invisible_delayed_challenge_calls_upstream_and_receives_article(
     prepared, site, tmp_path
 ):
-    from paper_fetch.providers.browser_runtime.context import open_browser_context
     from paper_fetch.providers.browser_runtime.byparr_engine import engine_name
+    from paper_fetch.providers.browser_runtime.context import open_browser_context
 
     if engine_name() != "invisible":
         pytest.skip("Invisible sync polling contract")
@@ -724,7 +723,7 @@ def test_invisible_delayed_challenge_calls_upstream_and_receives_article(
         assert b"Scientific results demonstrate" in response.body()
         assert "Scientific results demonstrate" in page.content()
         assert calls.count("/delayed-challenge") == calls.count("/article") == 1
-        operation = owner.diagnostics["byparr_navigations"][-1]
+        operation = context._paper_fetch_navigator.diagnostics["byparr_navigations"][-1]
         assert [doc["status"] for doc in operation["documents"]] == [403, 200]
         events = operation["events"]
         assert sum(event["kind"] == "solver_called" for event in events) == 1
@@ -800,7 +799,7 @@ def test_click_popup_and_iframe_automatic_validation_keep_relationships(
         settle_page_navigation(page, timeout_ms=10000)
         events = [
             event
-            for item in owner.diagnostics["byparr_navigations"]
+            for item in context._paper_fetch_navigator.diagnostics["byparr_navigations"]
             for event in item["events"]
         ]
         assert sum(event["kind"] == "navigation_managed" for event in events) >= 3
@@ -846,7 +845,9 @@ def test_ieee_iframe_pdf_keeps_real_response_or_download_under_byparr(
     from paper_fetch.providers.browser_runtime.context import open_browser_context
 
     config = replace(
-        _config(tmp_path), provider="ieee", doi="10.1109/test", state_mode="native"
+        _config(tmp_path),
+        provider="ieee",
+        doi="10.1109/test",
     )
     owner, context = open_browser_context(config)
     body = b"%PDF-1.7\nlocal IEEE original bytes\n%%EOF"
@@ -892,7 +893,9 @@ def test_wiley_page_image_captures_original_bytes_under_byparr(prepared, tmp_pat
     asset = figure(root, 1)
     body = png_bytes(640, 480)
     config = replace(
-        _config(tmp_path), provider="wiley", doi="10.1111/test", state_mode="native"
+        _config(tmp_path),
+        provider="wiley",
+        doi="10.1111/test",
     )
     with RuntimeContext(env={}) as runtime:
         context = runtime.new_browser_context_for_runtime_config(config)

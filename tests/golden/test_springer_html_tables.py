@@ -1,13 +1,16 @@
 from __future__ import annotations
+
 import re
 import unittest
+
 from bs4 import BeautifulSoup
-from paper_fetch.providers import _springer_html as springer_html
-from paper_fetch.providers import springer as springer_provider
+
 from paper_fetch.extraction.html.tables import render_table_markdown
+from paper_fetch.providers import _springer_markdown
+from paper_fetch.providers import springer as springer_provider
 from paper_fetch.runtime import RuntimeContext
 from tests.golden_criteria import golden_criteria_asset
-
+from tests.support.transport import RecordedStreamTransport
 
 SPRINGER_CLASSIC_DOI = "10.1007/s10584-011-0143-4"
 SPRINGER_CLASSIC_TITLE = "Hydrological response to climate change in a glacierized catchment in the Himalayas"
@@ -53,7 +56,7 @@ NATURE_HEADER_SVG_URL = (
 )
 
 
-class FakeTransport:
+class FakeTransport(RecordedStreamTransport):
     def __init__(self, responses: dict[str, dict[str, object] | Exception]) -> None:
         self.responses = responses
 
@@ -168,7 +171,7 @@ class SpringerHtmlTableTests(unittest.TestCase):
             encoding="utf-8", errors="ignore"
         )
 
-        markdown = springer_html.extract_html_payload(
+        markdown = _springer_markdown.extract_html_payload(
             html, SPRINGER_CLASSIC_LANDING_URL, title=SPRINGER_CLASSIC_TITLE
         )["markdown_text"]
 
@@ -403,11 +406,11 @@ class SpringerHtmlTableTests(unittest.TestCase):
                 has_markdown_table or has_image_asset or has_degraded_placeholder,
                 f"{label} was not rendered as a table, image asset, or degraded placeholder",
             )
-        self.assertIn(f"![Table 1]({table_1_image_url})", markdown)
+        self.assertIn(f"![Extended Data Table 1]({table_1_image_url})", markdown)
         self.assertIn(
             "**Extended Data Table 1.** Global summary of annual NEE", markdown
         )
-        self.assertIn(f"![Table 2]({table_2_image_url})", markdown)
+        self.assertIn(f"![Extended Data Table 2]({table_2_image_url})", markdown)
         self.assertIn("**Extended Data Table 3.** [Table body unavailable:", markdown)
         self.assertIn("**Extended Data Table 4.** CMIP5 model summary", markdown)
         self.assertIn(

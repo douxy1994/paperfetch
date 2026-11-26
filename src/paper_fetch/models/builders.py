@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import re
-
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
-from collections.abc import Mapping
+
+from bs4 import BeautifulSoup
 
 from ..markdown.citations import normalize_inline_citation_markdown
+from ..publication_dates import normalize_publication_dates
 from ..publisher_identity import normalize_doi
-from ..reason_codes import FULLTEXT
 from ..quality.access_boundary import confirmed_paywall, paywall_failure
-from ..tracing import TraceEvent, source_trail_from_trace, trace_from_markers
+from ..reason_codes import FULLTEXT
+from ..tracing import TraceEvent
 from ..utils import normalize_text, safe_text
 from .markdown import (
     NUMBERED_REFERENCE_PATTERN,
@@ -175,8 +176,6 @@ def _apply_provider_render_policy(
 def _plain_metadata_abstract(value: Any) -> str:
     text = safe_text(value)
     if re.search(r"</?[a-z][^>]*>", text, re.I):
-        from bs4 import BeautifulSoup
-
         text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
     return text
 
@@ -194,7 +193,11 @@ def build_metadata(metadata: Mapping[str, Any]) -> Metadata:
         )
         or None,
         article_type=normalize_inline_html_text(metadata.get("article_type")) or None,
-        published=normalize_inline_html_text(metadata.get("published")) or None,
+        publication_dates=normalize_publication_dates(
+            metadata.get("publication_dates")
+        ),
+        relations=list(metadata.get("relations") or []),
+        update_to=list(metadata.get("update_to") or []),
         keywords=[
             normalize_inline_html_text(item)
             for item in (metadata.get("keywords") or [])
@@ -215,12 +218,12 @@ def metadata_only_article(
     metadata: Mapping[str, Any],
     doi: str | None = None,
     warnings: list[str] | None = None,
-    source_trail: list[str] | None = None,
+    events: list[TraceEvent] | None = None,
     trace: list[TraceEvent] | None = None,
 ) -> ArticleModel:
     article_metadata = build_metadata(metadata)
     references = build_references(metadata.get("references"))
-    effective_trace = list(trace or trace_from_markers(source_trail))
+    effective_trace = [*(events or []), *(trace or [])]
     token_estimate_breakdown = build_token_estimate_breakdown(
         abstract_text=article_metadata.abstract,
         sections=[],
@@ -234,12 +237,12 @@ def metadata_only_article(
         sections=[],
         references=references,
         assets=[],
+        trace=effective_trace,
         quality=Quality(
             has_fulltext=False,
             token_estimate=token_estimate,
             has_abstract=bool(article_metadata.abstract),
             warnings=list(warnings or []),
-            source_trail=list(source_trail or source_trail_from_trace(effective_trace)),
             token_estimate_breakdown=token_estimate_breakdown,
         ),
     )
@@ -332,7 +335,7 @@ def article_from_structure(
     conversion_notes: list[str],
     references: list[Reference] | None = None,
     warnings: list[str] | None = None,
-    source_trail: list[str] | None = None,
+    events: list[TraceEvent] | None = None,
     trace: list[TraceEvent] | None = None,
     availability_diagnostics: Mapping[str, Any] | None = None,
     semantic_losses: SemanticLosses | Mapping[str, Any] | None = None,
@@ -345,7 +348,7 @@ def article_from_structure(
         metadata, availability_diagnostics, abstract_sections, abstract_lines
     )
     article_metadata = build_metadata(metadata)
-    effective_trace = list(trace or trace_from_markers(source_trail))
+    effective_trace = [*(events or []), *(trace or [])]
     explicit_abstract_sections = _abstract_sections_from_blocks(
         abstract_sections
     ) or _abstract_sections_from_lines(abstract_lines)
@@ -425,13 +428,13 @@ def article_from_structure(
         sections=sections,
         references=normalized_references,
         assets=assets,
+        trace=effective_trace,
         quality=Quality(
             has_fulltext=content_kind == FULLTEXT,
             token_estimate=token_estimate,
             content_kind=content_kind,
             has_abstract=bool(article_metadata.abstract),
             warnings=list(warnings or []),
-            source_trail=list(source_trail or source_trail_from_trace(effective_trace)),
             token_estimate_breakdown=token_estimate_breakdown,
         ),
     )
@@ -466,7 +469,7 @@ def article_from_markdown(
     section_hints: Sequence[SectionHint | Mapping[str, Any]] | None = None,
     assets: Sequence[Mapping[str, Any]] | None = None,
     warnings: list[str] | None = None,
-    source_trail: list[str] | None = None,
+    events: list[TraceEvent] | None = None,
     trace: list[TraceEvent] | None = None,
     availability_diagnostics: Mapping[str, Any] | None = None,
     semantic_losses: SemanticLosses | Mapping[str, Any] | None = None,
@@ -477,7 +480,7 @@ def article_from_markdown(
     is_pdf = pdf_representation or source.endswith("_pdf")
     _check_access_diagnostics(metadata, availability_diagnostics, abstract_sections)
     article_metadata = build_metadata(metadata)
-    effective_trace = list(trace or trace_from_markers(source_trail))
+    effective_trace = [*(events or []), *(trace or [])]
     normalized_assets = [
         _asset_from_entry(
             item,
@@ -520,6 +523,11 @@ def article_from_markdown(
             _normalize_inline_citations_in_section(section)
             for section in _abstract_sections_from_blocks(abstract_sections)
         ]
+        for section in explicit_abstract_sections:
+            if "![" in section.text:
+                section.text = rewrite_markdown_asset_links(
+                    section.text, normalized_assets
+                )
         sections = list(explicit_abstract_sections)
         extracted_abstract = first_abstract_text(
             abstract_text=None, sections=explicit_abstract_sections
@@ -573,13 +581,13 @@ def article_from_markdown(
         sections=sections,
         references=references,
         assets=normalized_assets,
+        trace=effective_trace,
         quality=Quality(
             has_fulltext=content_kind == FULLTEXT,
             token_estimate=token_estimate,
             content_kind=content_kind,
             has_abstract=bool(article_metadata.abstract),
             warnings=list(warnings or []),
-            source_trail=list(source_trail or source_trail_from_trace(effective_trace)),
             token_estimate_breakdown=token_estimate_breakdown,
         ),
     )

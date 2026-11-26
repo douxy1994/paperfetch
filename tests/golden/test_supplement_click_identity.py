@@ -1,10 +1,10 @@
 """Original publisher links remain usable without changing body discovery."""
 
-from urllib.parse import urljoin, urlsplit
 import json
+from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
 import pytest
+from bs4 import BeautifulSoup
 
 from paper_fetch.providers import (
     _annualreviews_html,
@@ -13,11 +13,12 @@ from paper_fetch.providers import (
     _mdpi_assets,
     royalsocietypublishing,
 )
+from paper_fetch.providers._definitions import PROVIDER_DEFINITIONS
 from paper_fetch.providers._ieee_supplementary import (
     _supplementary_assets_from_ieee_multimedia_payload,
 )
+from paper_fetch.providers._registry import browser_asset_policy
 from paper_fetch.providers.browser_workflow.asset_download import (
-    _CLICK_SUPPLEMENT_PROVIDERS,
     plan_browser_asset_download,
 )
 from paper_fetch.runtime import RuntimeContext
@@ -27,7 +28,13 @@ from tests.support.acquired_article_assets import CLIENTS
 
 
 @pytest.mark.parametrize(
-    "provider", sorted(_CLICK_SUPPLEMENT_PROVIDERS - {"ieee", "iop"})
+    "provider",
+    sorted(
+        provider
+        for provider in PROVIDER_DEFINITIONS
+        if provider not in {"ieee", "iop"}
+        and browser_asset_policy(provider).click_supplements
+    ),
 )
 def test_real_article_supplement_href_and_body_scope(provider, tmp_path):
     sample = provider_benchmark_sample(provider)
@@ -103,7 +110,7 @@ def test_real_article_supplement_href_and_body_scope(provider, tmp_path):
             )
         else:
             assert urljoin(source_url, asset["source_href"]) == asset["url"]
-    if provider in {"mdpi", "annualreviews", "science", "wiley", "elsevier"}:
+    if provider in {"mdpi", "annualreviews", "rsc", "science", "wiley", "elsevier"}:
         assert supplements, "Known captured article must retain its attachments"
 
 
@@ -142,9 +149,9 @@ def test_real_iop_directory_retains_attachment_id_and_original_link():
     "provider", ["science", "wiley", "mdpi", "annualreviews", "acs", "iop"]
 )
 def test_independent_supplementary_scope_replays_publisher_material_links(provider):
-    from paper_fetch.providers.supplementary import _html_assets
     from paper_fetch.extraction.html._metadata import parse_html_metadata
     from paper_fetch.providers import annualreviews, mdpi
+    from paper_fetch.providers.supplementary import _html_assets
 
     sample = provider_benchmark_sample(provider)
     doi, url = sample.doi, sample.landing_url
@@ -185,8 +192,8 @@ def test_independent_supplementary_scope_replays_publisher_material_links(provid
 
 
 def test_independent_springer_scope_keeps_extended_and_source_data():
-    from paper_fetch.providers.supplementary import _html_assets
     from paper_fetch.providers.springer import SpringerClient
+    from paper_fetch.providers.supplementary import _html_assets
 
     doi = "10.1038/s41561-022-00912-7"
     html = golden_criteria_asset(doi, "original.html").read_text()

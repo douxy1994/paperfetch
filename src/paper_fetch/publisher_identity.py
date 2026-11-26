@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import html
 import importlib
-import functools
 import re
-import urllib.parse
 import unicodedata
+import urllib.parse
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
-from collections.abc import Mapping
 
 from rapidfuzz.fuzz import ratio
 
 from .normalize_journal_name import normalize_journal_name
+from .rsc_url import is_rsc_journal_url, rsc_legacy_doi
 from .utils import normalize_text
 
 PUBLISHER_PROVIDER_MAP: dict[str, str] | None = None
@@ -48,6 +49,15 @@ URL_DOI_TEMPLATE_MARKERS = ("{doi}", "{doi_quoted}")
 _ARXIV_ID_PATTERN = re.compile(
     r"(?:arxiv[.:/])?(?P<id>\d{4}\.\d{4,5})(?P<version>v\d+)?",
     flags=re.IGNORECASE,
+)
+_AMS_ARTICLE_PATH_PATTERN = re.compile(
+    r"/(?:view|downloadpdf(?:/view)?)/journals/[a-z0-9]+/"
+    r"(?:[0-9]+/[0-9]+|aop/(?P<aop_id>[a-z][a-z0-9]*-d-[0-9]{2}-[0-9]+\.[0-9]+))/"
+    r"(?P<article_id>[a-z][a-z0-9]*-d-[0-9]{2}-[0-9]+\.[0-9]+)\.(?:xml|pdf)",
+    flags=re.IGNORECASE,
+)
+_NATURE_ARTICLE_PATH_PATTERN = re.compile(
+    r"/articles/(s[0-9]{5}-[0-9]{3}-[0-9]{4,5}-[a-zA-Z0-9])"
 )
 
 
@@ -218,12 +228,28 @@ def _strip_url_doi_route_suffixes(doi: str, provider: str | None) -> str:
     return normalize_doi(value)
 
 
+def nature_doi_from_article_url(url: str) -> str | None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+        "nature.com",
+        "www.nature.com",
+    }:
+        return None
+    match = _NATURE_ARTICLE_PATH_PATTERN.fullmatch(parsed.path)
+    return f"10.1038/{match[1].lower()}" if match else None
+
+
 def extract_doi_from_url(url: str | None) -> str | None:
     if not url:
         return None
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return extract_doi(url)
+    if doi := nature_doi_from_article_url(url):
+        return doi
+    if is_rsc_journal_url(url):
+        doi = rsc_legacy_doi(url) or extract_doi(_path_text_from_parsed_url(parsed))
+        return doi if doi and doi.startswith("10.1039/") else None
     provider = infer_provider_from_url(url)
     for _, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
         query_doi = extract_doi(value)
@@ -232,6 +258,14 @@ def extract_doi_from_url(url: str | None) -> str | None:
     path_doi = extract_doi(_path_text_from_parsed_url(parsed))
     if path_doi:
         return _strip_url_doi_route_suffixes(path_doi, provider) or path_doi
+    hostname = (parsed.hostname or "").lower()
+    if hostname == "journals.ametsoc.org" or hostname.endswith(".journals.ametsoc.org"):
+        match = _AMS_ARTICLE_PATH_PATTERN.fullmatch(_path_text_from_parsed_url(parsed))
+        if match:
+            article_id = match.group("article_id").lower()
+            aop_id = match.group("aop_id")
+            if aop_id is None or aop_id.lower() == article_id:
+                return normalize_doi(f"10.1175/{article_id}")
     return None
 
 

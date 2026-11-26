@@ -12,7 +12,7 @@ from paper_fetch.extraction.table_grid import (
     TableRow,
     normalize_table,
 )
-from paper_fetch.extraction.xml_tables import parse_xml_table, parse_xml_table_groups
+from paper_fetch.extraction.xml_tables import parse_xml_table_groups
 from paper_fetch.utils import normalize_text
 
 
@@ -22,7 +22,7 @@ def _xml_cell_text(cell: ET.Element) -> str:
 
 def _normalized_xml_table(xml_text: str):
     root = ET.fromstring(xml_text)
-    parsed = parse_xml_table(root, render_cell_text=_xml_cell_text)
+    parsed = parse_xml_table_groups(root, render_cell_text=_xml_cell_text)[0]
     return normalize_table(
         parsed.rows,
         declared_width=parsed.declared_width,
@@ -59,7 +59,7 @@ def test_xml_table_tag_matching_preserves_supported_name_forms() -> None:
         )
         entry.text = style
 
-        parsed = parse_xml_table(root, render_cell_text=_xml_cell_text)
+        parsed = parse_xml_table_groups(root, render_cell_text=_xml_cell_text)[0]
 
         assert parsed.declared_width == 1
         assert parsed.rows == (
@@ -320,7 +320,25 @@ def test_table_without_tgroup_remains_one_compatible_group() -> None:
 """
     )
 
-    legacy = parse_xml_table(root, render_cell_text=_xml_cell_text)
+    legacy = parse_xml_table_groups(root, render_cell_text=_xml_cell_text)[0]
     groups = parse_xml_table_groups(root, render_cell_text=_xml_cell_text)
 
     assert groups == (legacy,)
+
+
+def test_crossed_spans_project_source_fields_only_with_two_observations():
+    header = (
+        TableRow((TableCell("CI", colspan=3),), role="header"),
+        TableRow((TableCell("Lower"), TableCell("Upper", colspan=2)), role="header"),
+    )
+    pair = TableRow((TableCell("0.98", colspan=2), TableCell("1.14")))
+    # A sibling column keeps the CI spanner inside the table width.
+    rows = tuple(
+        TableRow((TableCell("Age"), *row.cells), role=row.role)
+        for row in (*header, pair)
+    )
+    projected = normalize_table(rows)
+    assert projected.headers[-2:] == ("CI / Lower", "CI / Upper")
+    assert projected.rows[0][-2:] == ("0.98", "1.14")
+    independent = TableRow(tuple(TableCell(text) for text in ("Weight", "1", "2", "3")))
+    assert normalize_table((*rows, independent)).rows[-1] == ("Weight", "1", "2", "3")

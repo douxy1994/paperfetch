@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
+from ..utils import normalize_text
 from .table_grid import (
     TableCell,
     TableConversionReason,
     TableRow,
 )
-from ..utils import normalize_text
-
 
 RenderXmlCellText = Callable[[ET.Element], str]
 
@@ -250,17 +249,4 @@ def parse_xml_table_groups(
     return tuple(
         _parse_xml_table_root(tgroup, render_cell_text=render_cell_text)
         for tgroup in tgroups
-    )
-
-
-def parse_xml_table(
-    table_root: ET.Element,
-    *,
-    render_cell_text: RenderXmlCellText,
-) -> ParsedXmlTable:
-    """Parse XML rows using the legacy single-table compatibility contract."""
-
-    return _parse_xml_table_root(
-        table_root,
-        render_cell_text=render_cell_text,
     )

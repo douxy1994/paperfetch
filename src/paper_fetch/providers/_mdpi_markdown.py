@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 from collections.abc import Mapping
+from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
+from ..extraction.html.object_links import resolve_retained_object_links
 from ..extraction.html.parsing import choose_parser
 from ..extraction.html.renderer import clean_rendered_markdown, render_html_markdown
 from ..extraction.html.semantics import collect_html_section_hints
@@ -29,13 +30,13 @@ from ._mdpi_dom import (
     MDPI_NOISE_PROFILE,
     _article_container_html,
     _mdpi_image_url,
+    _mdpi_retained_link_targets,
 )
 from ._mdpi_references import (
     _remove_reference_ui_tokens,
     extract_keywords,
     extract_references,
 )
-from ..extraction.html.object_links import resolve_retained_object_links
 
 _NOISY_MARKDOWN_LINES = {
     "browse figures",
@@ -100,20 +101,9 @@ def _abstract_section_payload(abstract_text: str | None) -> list[dict[str, str]]
 
 def _resolve_mdpi_retained_links(markdown: str, html_text: str, source_url: str) -> str:
     soup = BeautifulSoup(html_text, choose_parser())
-    targets = {
-        str(node["id"]): str(node["id"])
-        for node in soup.select("#html-references_list li[id]")
-    }
-    for wrapper in soup.select(".html-table-wrap[id]"):
-        target = str(wrapper["id"])
-        targets[target] = target
-        for link in wrapper.select('a[href^="#"]'):
-            popup_id = str(link["href"])[1:]
-            popup = soup.find(id=popup_id)
-            if isinstance(popup, Tag) and "html-table_show" in popup.get("class", []):
-                # Link to the visible owner, not a hidden lightbox body.
-                targets[popup_id] = target
-    return resolve_retained_object_links(markdown, source_url, targets)
+    return resolve_retained_object_links(
+        markdown, source_url, _mdpi_retained_link_targets(soup)
+    )
 
 
 def _normalize_mdpi_markdown(markdown_text: str) -> str:
@@ -145,6 +135,7 @@ def extract_markdown(
     article_html, title, abstract_text, container_text_length = _article_container_html(
         html_text,
         metadata,
+        source_url,
     )
     article_soup = BeautifulSoup(article_html, choose_parser())
     article = article_soup.find("article")

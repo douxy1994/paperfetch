@@ -5,10 +5,11 @@ from __future__ import annotations
 import copy
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from collections.abc import Mapping, Sequence
 
+from ..extraction.markdown_render import MarkdownList, render_list
 from ._article_markdown_common import (
     add_figure_once,
     child_text,
@@ -30,18 +31,17 @@ from ._article_markdown_elsevier_tables import (
     should_render_elsevier_table_entry,
 )
 from ._article_markdown_math import FormulaRenderResult, render_display_formula_result
-from ..extraction.markdown_render import MarkdownList, render_list
+from ._elsevier_objects import (
+    build_elsevier_object_index,
+    elsevier_formula_locators,
+    resolve_elsevier_formula_locator,
+)
 from ._elsevier_xml_rules import (
     ELSEVIER_IMAGE_ASSET_TYPES,
     combine_elsevier_section_title,
     get_elsevier_element_rule,
     infer_elsevier_asset_group_key,
     should_ignore_elsevier_section_title,
-)
-from ._elsevier_objects import (
-    build_elsevier_object_index,
-    elsevier_formula_locators,
-    resolve_elsevier_formula_locator,
 )
 
 ELSEVIER_BLOCK_LOCAL_NAMES = {
@@ -376,12 +376,14 @@ def render_elsevier_blocks(
             if title_node is None:
                 title_node = first_child(child, "title")
             title = render_inline_text(title_node)
-            if should_ignore_elsevier_section_title(title):
+            if should_ignore_elsevier_section_title(title) and not (
+                inside_appendix and title.casefold() == "supplementary data"
+            ):
                 continue
             title = combine_elsevier_section_title(child_text(child, "label"), title)
             child_lines = render_elsevier_blocks(
                 child,
-                heading_level=heading_level + 1,
+                heading_level=heading_level + bool(title),
                 figure_lookup=lookup,
                 figure_entries=entries,
                 used_figure_keys=used_keys,
@@ -797,6 +799,8 @@ def elsevier_figure_registry(
             continue
         label = child_text(figure, "label") or "Figure"
         caption = render_inline_text(first_child(figure, "caption"))
+        if re.match(r"^Figura\s+\d", label, re.I) and not caption.startswith(label):
+            caption = f"**{label}.** {caption}"
         figure_id = normalize_text(figure.get("id"))
         locator = ""
         for node in list(figure):
@@ -877,6 +881,14 @@ def elsevier_figure_registry(
 def elsevier_supplement_entries(
     root: ET.Element, assets: list[dict[str, Any]], markdown_path: Path
 ) -> list[dict[str, Any]]:
+    index = build_elsevier_object_index(root)
+    appendix_components = {
+        id(node)
+        for appendix in root.iter()
+        if xml_local_name(appendix.tag) in {"appendix", "appendices"}
+        for node in appendix.iter()
+        if xml_local_name(node.tag) == "e-component"
+    }
     supplementary_assets: dict[str, dict[str, Any]] = {}
     for asset in assets:
         if asset.get("asset_type") != "supplementary" or not asset.get("path"):
@@ -884,7 +896,7 @@ def elsevier_supplement_entries(
         source_ref = (asset.get("source_ref") or "").strip()
         if source_ref:
             supplementary_assets[source_ref] = asset
-            supplementary_assets[normalize_text(source_ref)] = asset
+            supplementary_assets[infer_elsevier_asset_group_key(source_ref)] = asset
 
     entries: list[dict[str, Any]] = []
     used_paths: set[str] = set()
@@ -905,6 +917,22 @@ def elsevier_supplement_entries(
         matched_asset = supplementary_assets.get(locator) or supplementary_assets.get(
             normalize_text(locator)
         )
+        if not matched_asset and id(component) in appendix_components:
+            remote = index.get(locator) or {}
+            url = remote.get("source_url")
+            if url and url not in used_paths:
+                used_paths.add(url)
+                entries.append(
+                    {
+                        **remote,
+                        "link": url,
+                        "heading": label
+                        or child_text(component, "alt-text")
+                        or locator,
+                        "caption": caption,
+                        "section": "supplementary",
+                    }
+                )
         if not matched_asset or matched_asset["path"] in used_paths:
             continue
         used_paths.add(matched_asset["path"])

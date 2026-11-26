@@ -3,28 +3,26 @@ from __future__ import annotations
 import importlib.util
 import os
 import tempfile
-from pathlib import Path
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from paper_fetch.browser_preflight import (
     BrowserPreflightResult,
     preflight_browser_provider,
     static_browser_capabilities,
 )
+from paper_fetch.browser_runtime_policy import engine_name, selected_backend
 from paper_fetch.config import (
-    AMS_STORAGE_STATE_JSON_ENV_VAR,
     BROWSER_BINARY_PATH_ENV_VAR,
     BROWSER_PROFILE_DIR_ENV_VAR,
     BROWSER_USER_DATA_DIR_ENV_VAR,
-    WILEY_PROFILE_DIR_ENV_VAR,
-    WILEY_STORAGE_STATE_JSON_ENV_VAR,
     build_runtime_env,
+    resolve_user_data_dir,
 )
 from paper_fetch.formula.paths import FORMULA_TOOLS_DIR_ENV_VAR
 from paper_fetch.providers.browser_workflow.shared import normalize_browser_url
 from paper_fetch.publisher_identity import normalize_doi
 from paper_fetch.reason_codes import NO_ACCESS
-from paper_fetch.providers.browser_runtime.selection import selected_backend
 from tests._environment import (
     PRESERVED_CAMOUFOX_CACHE_HOME_ENV_VAR,
     PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR,
@@ -47,8 +45,6 @@ def build_isolated_live_env(
 ) -> tuple[SecretSafeEnvironment, tempfile.TemporaryDirectory]:
     tempdir = tempfile.TemporaryDirectory(prefix="paper-fetch-live-xdg-")
     env = SecretSafeEnvironment(build_runtime_env(base_env))
-    from paper_fetch.config import resolve_user_data_dir
-
     env.setdefault(
         "PAPER_FETCH_BROWSER_COMPONENT_CACHE",
         str(resolve_user_data_dir(env) / "byparr"),
@@ -60,16 +56,11 @@ def build_isolated_live_env(
     for name in (
         BROWSER_PROFILE_DIR_ENV_VAR,
         BROWSER_USER_DATA_DIR_ENV_VAR,
-        AMS_STORAGE_STATE_JSON_ENV_VAR,
-        WILEY_PROFILE_DIR_ENV_VAR,
-        WILEY_STORAGE_STATE_JSON_ENV_VAR,
     ):
         env.pop(name, None)
     preserved_executable = os.environ.get(
         PRESERVED_CAMOUFOX_EXECUTABLE_ENV_VAR, ""
     ).strip()
-    from paper_fetch.providers.browser_runtime.byparr_engine import engine_name
-
     if (
         engine_name() == "camoufox"
         and preserved_executable
@@ -100,11 +91,17 @@ def build_isolated_live_env(
 
 
 def require_browser_or_skip(testcase, env: Mapping[str, str], *, provider: str) -> None:
-    if importlib.util.find_spec("playwright.sync_api") is None:
+    if importlib.util.find_spec("playwright") is None:
         testcase.skipTest("Playwright Python package is not installed.")
     selected_backend(env, provider=provider)
-    if importlib.util.find_spec("camoufox") is None:
-        testcase.skipTest("Camoufox Python package is not installed.")
+    packages = (
+        ("invisible_playwright", "invisible_core")
+        if engine_name() == "invisible"
+        else ("camoufox",)
+    )
+    for package in packages:
+        if importlib.util.find_spec(package) is None:
+            testcase.skipTest(f"{package} Python package is not installed.")
 
 
 def require_camoufox_or_skip(testcase, env: Mapping[str, str]) -> None:
@@ -116,16 +113,15 @@ def is_machine_readable_no_access(payload: Mapping[str, object]) -> bool:
         payload.get(key) == NO_ACCESS for key in ("status", "code", "error_category")
     ):
         return True
-    source_trail = payload.get("source_trail")
-    if not isinstance(source_trail, Sequence) or isinstance(
-        source_trail, (str, bytes, bytearray)
-    ):
+    events = payload.get("trace")
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes, bytearray)):
         return False
     return any(
-        isinstance(marker, str)
-        and marker.startswith("route:provider_candidate_")
-        and marker.endswith("_access_boundary_stop")
-        for marker in source_trail
+        isinstance(event, Mapping)
+        and event.get("stage") == "route"
+        and str(event.get("component", "")).startswith("provider_candidate_")
+        and str(event.get("component", "")).endswith("_access_boundary_stop")
+        for event in events
     )
 
 
@@ -182,11 +178,6 @@ def preflight_selected_browser_or_skip(
     if result is None:
         preflight_kwargs = {
             "env": env,
-            # AIP's anti-bot cookies are tied to Camoufox's per-process
-            # fingerprint. Persisting a successful probe into the acceptance
-            # profile can turn the immediately following fresh launch into an
-            # empty shell; its cold-start test covers the no-state path.
-            "save_storage_state": provider != "aip",
             "download_dir": (
                 artifact_root / f"{provider}-{backend}"
                 if artifact_root is not None

@@ -1,10 +1,174 @@
 # 更新日志
 
+> 历史记录：7.6.3 及更早版本的 MCP 接口和注册说明适用于当时版本；7.7.0 已迁移为 CLI＋Skill，安装器自动清理确认归属本工具的旧注册。
+
 本文件是 [`CHANGELOG.md`](CHANGELOG.md) 的中文对照版，记录 `paper-fetch-skill` 所有值得关注的公共变更。
 
 ## 未发布
 
 <!-- SCAFFOLD: changelog-unreleased -->
+
+## 8.2.0 - 2026-11-26
+
+- 改进 HTML 和 XML 到 Markdown 的转换。多层表头与表体的合并方向不同时，能更准确地对齐数据列。正文图片优先按完整来源匹配本地文件，匹配有歧义时保留原链接。提取修订号升至 15。
+- 改进 arXiv 官方 HTML 的章节划分，保留摘要后直接开始的无标题正文，并提取关键词、PACS 分类和作者注记。
+- Elsevier XML 全文验收后，最多用 15 秒通过 Crossref 补全缺失的参考文献 DOI。正常零命中与服务故障分别记录，保留已匹配的 DOI 和原始引文顺序。
+- 使用 `asset_profile=all` 时，Elsevier XML 补充材料保留来源附录标题、引介语和附件说明，附件优先链接已下载的本地文件。
+- HTML 提取依赖 trafilatura 升级至 2.4.0，保留行内数学公式和表格锚点。
+
+## 8.1.2 - 2026-11-25
+
+- `lookup --query-file` 支持批量查找 DOI。启用 `--include-legacy` 后，可从 v8 和 v2 sidecar、旧 manifest 及带受管 frontmatter 的 Markdown 找回历史全文。历史结果仍标记为未经当前验收。
+- 为公式图、插图和表格图记录 Markdown 位置。`fetch-assets --kind` 可按这三类图片筛选，紧凑回执在有位置记录时返回对应正文行号。
+- 通过 NCBI 解析 PubMed 和 PubMed Central 链接，识别论文时排除浏览器验证页标题。`check` 探测失败时报告 provider、阶段、HTTP 状态、错误分类及是否可重试。
+- HTTP 响应头和正文读取共用请求期限，全文抓取各次尝试记录耗时。为 Elsevier XML 参考文献 DOI 补全设定时限，保留到期前找到的匹配，并使用更严格的期刊引文证据。提取修订号升至 14。
+- Linux 和 macOS 离线安装新增受管的 `~/.local/bin/paper-fetch` 启动器。指定 `--reuse-env-file` 后，两个离线 CLI 入口默认读取选定的外部环境文件，未激活安装环境的 shell 也适用。
+
+## 8.1.1 - 2026-11-23
+
+- 为成功、失败和取消的抓取逐条保存 `receipt.json`，使用 `--output -` 将正文写到 stdout 时也保留回执。文本进度显示回执目录，以及浏览器排队和执行耗时。
+- `paper-fetch lookup` 支持在多个输出目录中查找已验收全文。启用 `--include-legacy` 后，可回退读取旧版 v2 sidecar 中的全文，并标记为历史结果、未经当前验收。
+- 为 Wiley 公式图片资产记录从 1 开始的 Markdown 行号和列号，便于按阅读段落补取对应图片。
+- 在 Wiley TDM 和 Copernicus 直连 PDF 的诊断中记录下载耗时、转换耗时和 Markdown 缓存状态。
+
+## 8.1.0 - 2026-11-22
+
+- 新增英国皇家化学会（RSC）期刊支持，识别 `10.1039/` DOI 和新旧两代文章 URL。先通过浏览器获取官方 HTML，必要时尝试同篇 PDF，可用 `paper-fetch auth rsc` 保存登录状态。
+- 提取 RSC 正文、图文摘要、参考文献和补充材料，保留合并表格单元格、化学结构图和公式编号。提取修订号升至 13，新请求按当前提取规则处理。
+- Linux 和 Windows x86-64 浏览器运行时升级至 InvisiblePlaywright 0.58.0 和 invisible-core 68.80.0。使用上游 POSIX 启动机制，并修复在新标签页打开 PDF 时的下载问题。
+- 刷新 Python、Byparr 和公式工具的锁定依赖。trafilatura 保持 2.2.0。Camoufox 分支的 Playwright 锁定 1.62.0，Linux 和 Windows x86-64 分支锁定 1.65.2。
+
+## 8.0.0 - 2026-11-19
+
+本次稳定版提供 Linux x86_64 和 macOS 15+ Apple Silicon（均覆盖 CPython 3.11–3.14），以及 Windows x86_64（CPython 3.14）离线安装包。四个 macOS 安装包从原标签提交构建后补发至 v8.0.0。
+
+### CLI、数据契约与缓存
+
+- 将 `paper_fetch.cli` 拆分为子包，以强类型命令模型与显式输出规划统一驱动 `fetch`、`lookup`、`resolve`、`check`、`fetch-assets`、`auth`、`browser-preflight`、`doctor` 和 `update`。
+- 新增 `paper-fetch lookup --doi DOI --output-dir DIR` 只读找回目录内未截断且快照完好的已验收全文，并为已完成全文生成从 1 起算的章节行号索引 `sections.json`（回执新增 `section_index_path`）。普通正文预设默认保持 `asset_profile=none`，仅 `--target supplementary` 默认下载附件。
+- 将 `FetchAcceptanceReport` 与 `ManifestRecord` 升级至 schema v3（打包 `manifest-record-v3.schema.json`）：验收报告移除 `minimum_reader_schema_version`、`fetch.completed`、嵌套 `table`/`formula` 子分面、平铺的 `body_*`、`total` 与 `remote_links_preserved` 字段。正文资产计数从 `asset.body_assets` 读取，语义损失从 `content.semantic_losses` 读取。CLI 全文回执升级至 schema v2，精简身份和资产摘要。`fetch-assets --manifest` 要求 v3 manifest。`ManifestRecord` 移除顶层重复镜像的 `query`、`identity`、`doi`、`source`、`acquisition`、`fallback_codes`、`warning_codes`、`failure_codes`、`semantic_losses` 与 `asset_summary`，统一从 `record.request` 和 `record.acceptance` 读取，CLI `paper-fetch/receipt` 顶层便捷字段保持不变。
+- 将 `FetchCache` sidecar 升级至 v8，仅写入单文件 `<doi>.<request_fingerprint>.fetch-envelope.json`，移除 `.paper-fetch-cache.json`／`.paper-fetch-mcp-cache.json` 缓存索引、缓存巡检模块与无指纹双写；读取时先精确匹配请求指纹，再按同 DOI 前缀扫描超集变体，经轻量头部过滤后再反序列化并核验目录内资产。
+
+### 浏览器运行时、传输与安装
+
+- 将原 `_playwright_browser` 与 `runtime_browser` 归位至 `providers.browser_runtime`（`html_fetcher`、`readiness`、`telemetry` 与 `sessions`），后端层拍平为单一 `ByparrBackend`；移除未使用的浏览器后端选择层、`RuntimeContext` 旧 `_camoufox_*` 转发属性及 `PAPER_FETCH_WILEY_PROFILE_DIR` 环境变量别名。
+- 内聚化 HTTP 传输限流门控（`RequestRateGate` 统一管理同主机并发信号量、`Retry-After` 冷却与 QPS 时隙）及 HTML 资产两阶段下载状态机（`download`、`state`、`streaming`、`recovery`、`conversion`）；在 manifest `trace` 中记录 resolver、Crossref 元数据及 Springer HTML 请求、解析与正文提取阶段的 `duration_ms` 耗时。
+- 移除 `legacy_cleanup` 模块及 Unix／macOS／Windows 安装、升级、卸载脚本对 7.6.3 之前旧 MCP 注册与 Codex 配置块的清理逻辑；精简 `docs/macos-adaptation-contract.toml` 至长期支持矩阵、安全不变量与原生证据边界；启用 Ruff `I`（isort）导入排序并同步 Skill 与架构文档。
+
+## 7.7.2 - 2026-11-18
+
+- `paper-fetch fetch-assets --compact` 输出单行版本化回执，包含逐图结果和实际文件的绝对路径。图注和下载诊断保存到独立的脱敏明细文件。普通调用继续输出详细 JSON。
+- Skill 优先跨会话复用已有正文和图片。只缺图片时，从已有索引选出缺失项，再用原 manifest 一次补取。
+
+## 7.7.1 - 2026-11-17
+
+- 现代 AMS 文章 URL 可直接派生 `10.1175/` DOI，无需请求落地页，支持卷期与 AOP 的 HTML/PDF 路径；批量去重和缓存查询复用同一身份，再进入既有认证与获取流程。
+- AMS 正文、补充材料及定向补图联网前必须有经人工认证和原生 profile 重开验证的保存状态。交互 CLI 先认证再继续，批量与跨进程按实际 profile 协调，提示写 stderr；非交互及 Python 返回 `auth_required`。兼容缓存与已有本地文件可直接复用。
+- 三个抓取预设默认下载补充材料，显式禁止下载设置优先。schema-v1 回执新增 `target_satisfied`、脱敏 `error` 与资产验收原因码，保留生命周期状态及现有退出规则。
+- 补充基于回执／manifest 的建库、内部阅读快照排除、公式定向补图及已安装 Python 的 PDF 阅读交接说明。
+
+## 7.7.0 - 2026-11-16
+
+### CLI 与 Skill 文件交付
+
+- 移除 MCP 服务、协议依赖、console 入口、正文句柄、分页／导航及媒体转发；将可复用的缓存、文件核验与验收投影迁入协议无关模块。
+- `fetch` 默认采用 `temporary_read`：将完整 Markdown、逐篇 manifest、诊断及图片索引保存到独立临时目录，stdout 返回含身份、验收、来源和绝对路径的版本化紧凑 JSON 回执。默认不下载正文图片、不使用持久缓存；显式输出、格式和资产选项优先。通过 `--output -` 显式导出正文到 stdout。
+- 每个批量项完成后立即原子保存 manifest 并输出回执；保留按输入顺序生成的最终 JSONL、DOI 去重及取消后可独立读取的已完成结果。取得全文（含降级全文）返回 0，仅摘要、元数据或抓取失败返回 1，参数错误返回 2。
+- 新增支持单篇／批量的 `resolve`、`check` 子命令，check 仅探测可用性。`fetch-assets --manifest` 复用已有论文身份与图片索引补取选定图片，不重新抓取整篇正文。缓存复用归入 fetch，旧索引仅兼容读取，新写入使用通用索引名。
+
+### 浏览器协调与安装迁移
+
+- 适配 Camoufox 159.0-beta.42：macOS 未启用系统代理时，正式浏览器及 GPU 探测在 Juggler 启动前显式采用直连，避免读取空 PAC 配置导致启动超时；保留已有系统代理配置和浏览器自动更新。
+- 按规范化后的实际 profile 目录协调线程及多个 CLI 进程的浏览器任务。等待可取消、无排队超时，等待者让出批内执行名额；HTTP／API 路线与出版社限流保持独立。
+- 取得 profile 使用权后建立浏览器预算，context 重用、重试及浏览器 fallback 共用剩余预算；排除切换 profile 的排队时间，区分并记录排队／执行阶段与耗时。抓取、补图、认证和预检继续由所属线程关闭 context 并释放租约。
+- Unix／macOS／Windows 安装器、离线构建和分发验证不再生成 MCP 注册或 wrapper。安装、升级及卸载清理能够确认归属本工具的旧注册和 wrapper，涵盖自定义服务名；保留其他服务、原生登录态、论文及缓存。Skill `--check` 保持只读。
+- Skill 主路径改为优先复用用户文件／已有结果、读取 CLI 回执、搜索与分段阅读本地正文，必要时定向补图。续读与报告依据实际交付和实际阅读的证据。将有效缓存、身份、验收及批量场景迁出协议专属测试，同步平台契约和验证流程。
+
+## 7.6.3 - 2026-11-15
+
+### 定向补取图片与阅读
+
+- 新增 MCP `fetch_assets` 和 CLI `fetch-assets`，按 asset ID、已识别的图片 URL 或公式图片组补取指定论文图片；复用 provider 发现、下载校验与浏览器认证恢复，不重新抓取整篇正文或转换 PDF。
+- 内容句柄保留图片索引与逐项获取结果，重复补取复用已有文件，正文快照、字符偏移和原始 acceptance 保持不变。按上限返回内联图片或本地路径，明确交付原因与临时文件归属；更新 skill，将问题所需的公式和图件面板交给宿主 reader 实际读取。
+
+### 平台浏览器依赖与安装
+
+- Windows／Linux x64 的 browser/full 安装不再包含 Camoufox，改用 InvisiblePlaywright 0.49.1、invisible-core 61.62.0 和 Playwright `>=1.58,<2`（锁定 1.65.2）；macOS 与既有 ARM 回退路径保留 Camoufox 0.5.9 和 Playwright `>=1.58,<1.63`（锁定 1.62.0）。Linux arm64 继续仅提供在线安装。
+- 依实际引擎检查包、版本、状态并按需准备。Invisible 路径不导入或准备 Camoufox 浏览器及指纹模型，保留 Byparr 会话、原生认证目录、Cookie 同步、HTTP 请求及清理机制。
+- 安装 smoke 与离线构建验证目标引擎，在 `components.invisible` 或 `components.camoufox` 记录实际包及 Playwright 版本，Invisible 另记录 core 版本；依实际安装集合生成依赖证据和 SBOM。同步平台契约，将依赖 Camoufox 包的测试移至对应平台的 integration 层。
+- 更新 idutils、isbnlib2、jsonpointer、onnxruntime、Ruff 和 soupsieve 的兼容锁定版本，保留 Python／平台兼容分支及现有严格 pin；显式声明 Byparr 共用的 httpx 依赖。
+
+## 7.6.2 - 2026-11-14
+
+### MCP 内容交付与正文导航
+
+- MCP 输出升级至 v4，fetch-envelope sidecar 升至 v7。acquisition 仅在结果顶层出现一次，单篇／批量从统一 acceptance 派生 fallback、warning、failure 三组原因码。manifest／完整 acceptance 保持 v2、cache index 保持 v3；旧 sidecar 按版本不匹配处理，不迁移。
+- 精简补充材料和失败首包，将完整清单、来源 URL、逐项失败、acceptance 及 provider 原始诊断保留在可分页 diagnostics 快照；失败抓取同样提供诊断句柄，批量别名共享快照。公共参数校验统一返回结构化 `validation_error`，继续严格拒绝非法枚举、未知字段及越界值。
+- 新增只读 `navigate_content`，提供保留 Markdown 的标题目录、章节范围和不区分大小写的字面搜索；返回原文 Unicode 码点偏移供 `read_content` 使用，不改写正文或重新获取。
+
+### CLI、安装与诊断
+
+- CLI 新增 `temporary_read`、`archive` 预设，仅补全未显式指定的选项，保留输出、资产和渲染参数覆盖。文本终态显示执行状态、acceptance、全文／摘要／元数据范围和实际路径；JSONL terminal 协议保持不变。
+- MCP resource 与 `doctor --catalog [--json]` 共用运行时 catalog，直接表达补充材料 target、运行版本、解释器和安装来源；只有 catalog 可唯一对应时才提示规范 provider ID。
+- PDF 转换器的导入和调用改为当前解释器启动的独立子进程，附带输出进入日志，Markdown 经独立结果通道原样传递，保留父进程转换缓存。diagnostics 记录实际 PDF 字节 transport 与最终 URL。
+- Unix／Windows 直接注册和卸载 Codex MCP 时统一优先使用非空 `CODEX_HOME`，否则沿用宿主默认目录；认证错误保留 provider、人工检查／profile 重开阶段、实际窗口模式和原始 challenge reason。
+
+### 元数据、身份与阅读说明
+
+- 公开 `published` 字段直接替换为 `publication_dates=[{kind,value,source}]`，贯通全部 provider、合并、编解码、候选、渲染和文件命名。保留上游实际日期类型及多个日期，发表年份匹配排除 `created`，不保留旧字段兼容别名。
+- 作者按完整姓名、首字母和仅姓氏证据一对一匹配，明确姓名冲突为零，保留现有置信度及分差阈值；贯通上游文献类型、relation、update-to 和关联 DOI，不自动替换身份或追加关联论文获取。
+- skill 入口直接提供 fetch、分页和必要验收示例，补齐受管 CLI wrapper 发现及批量归档命令；移除固定重复 hash 和旧 bounded 字段检查，增加附件／DOCX 与指定图件交给宿主 reader 的短路径。
+
+## 7.6.1 - 2026-11-14
+
+- 为 Oxford Academic 接入独立 `target=supplementary`，覆盖 Python、CLI 及 MCP 单篇／批量入口；复用现有附件发现、签名链接去重和下载逻辑，不要求正文可读，保留论文身份校验与逐项失败报告。
+- 精简 MCP 公共说明与工具描述，文本总量减少约 42%；保留工具用途、读写副作用及正文读取规则，参数、schema 和返回结构不变。
+
+## 7.6.0 - 2026-11-13
+
+### 原生抓取预设与 MCP 分页正文
+
+- 单篇与批量抓取共用 `temporary_read`（默认）、`cacheable_read`、`archive` 预设；先展开预设，再合并显式参数，保留嵌套 strategy 和 `false` 覆盖。默认获取完整正文、全部参考文献并允许 metadata fallback，不请求正文资产；显式请求 body/all 资产时补齐下载参数，仍以显式覆盖为准。独立补充材料归档默认下载附件并保存材料索引。
+- 抓取正文统一通过 `content_ref`、`read_content` 消费，保存 Markdown 后仍可分页读取；支持 Unicode 分页、批量别名句柄复用、闲置失效及容量限制。返回 `preset`、`effective_options` 和实际文件快照，缓存／输出 scope 必须来自请求路径或显式配置。业务载荷仅放在 `structuredContent`，显式请求的图片保留为独立媒体。
+- 删除 `content_delivery` 和正文 inline 响应，移除批量抓取的 `detail`、`content_max_chars` 及片段统计；批量 JSONL 仍仅由显式 `batch_results` 启用。
+
+### 统一模型与接口变更
+
+- 完整 fetch envelope 仅保留一份 quality、acquisition 和结构化 trace，内嵌 article 只保存内容字段；独立 article 保留完整质量与来源信息。通过 `quality` 访问 envelope 质量，删除 `source_trail`、marker 转换、旧载荷投影、raw-only provider 适配及非 streaming transport 兼容分支。
+- MCP 输出升级为 v3、fetch-envelope sidecar 为 v6、cache index 为 v3；旧版本缓存明确拒绝，不迁移或删除。acceptance／manifest 保持 v2，历史采集证据保留原字节；移除过时的兼容导入、构造器和包装入口，PDF 转换器输出保持不变。
+
+### 原生浏览器 profile 与安装
+
+- Provider 浏览器后端固定为 Byparr，继续按平台选择引擎；认证、预检和抓取共用 `publisher-browser-profiles/<provider>/` 原生目录，支持显式目录覆盖，凭证 scope 绑定实际使用的 profile 与可信摘要。
+- 删除 JSON 浏览器状态模式、导入／导出设置及后端选择兼容别名；统一使用布尔开关 `--prepare-browsers` 准备所选平台引擎及 Byparr。安装和卸载只处理当前 skill 路径，同步技能、工具契约、部署说明及 macOS 适配门禁。
+- 修正 Windows 升级门禁对固定 7.4.2 卸载器旧路径所有权的断言；在全新安装、同版覆盖升级和卸载中验证当前版本仅管理现行路径。
+
+## 7.5.1 - 2026-11-12
+
+### Provider 运行时与资产下载
+
+- 分离 provider 静态定义与运行时懒加载，明确浏览器会话、各 provider 资产策略和结果组装的归属；保留 raw provider 适配、统一验收及资产预算预留的提交／回滚语义。
+- IOP 在既有预算内调度 HTTP 资产下载，浏览器恢复仍在调用线程执行；改进 IEEE 资产与补充材料下载恢复，以及 Annual Reviews、MDPI 的补充材料点击处理。
+
+### HTML 内容提取
+
+- 保留 ACS 分段表格与分组表头、JATS 代码段、嵌套引用块、出版社图表标签及对象链接；DOM 规范化前与渲染后共用 MDPI 可见表格锚点映射。修正各出版社的局部提取和 arXiv 前置信息图标处理，PDF 转换器输出保持透传。
+- 将提取修订号升级为 12，使缓存输出使用更新后的提取规则；更新受影响的 golden 基线与回归覆盖，保留采集来源记录；同步 provider 架构、提取和浏览器运行时文档。
+
+## 7.5.0 - 2026-11-11
+
+### 离线运行时与安装
+
+- Linux x64、macOS arm64 和 Windows x64 独立打包官方 Node.js 26.13.0。公式工具、Playwright 与 Byparr 通过 `MATHML_TO_LATEX_NODE_BIN` 和 `PLAYWRIGHT_NODEJS_PATH` 共用包内运行时，保留显式环境覆盖及 Playwright 包内原始文件。安装器 manifest 统一锁定归档 URL 和官方 SHA-256，离线依赖证据与 SBOM 记录许可证、来源和实际可执行文件摘要。
+- Windows 内置运行时升级为官方 CPython 3.14.10 x64，原生构建、依赖快照和证据目标改为 `windows-x86_64-cp314`，公开安装器文件名保持不变。原生门禁覆盖全新安装、从固定的 7.4.2 cp313 安装器升级、用户配置与下载文件保留以及宿主集成。
+- Linux 离线安装默认使用 `/usr/bin/python3`，macOS 继续使用 PATH 中的 `python3`。新增 `--python <interpreter>`／`--python=<interpreter>`，优先级高于 `PAPER_FETCH_OFFLINE_PYTHON_BIN`；CLI 与 MCP 复用记录的解释器绝对路径，缺失或不兼容时在安装前明确提示。
+
+### 依赖与公式工具
+
+- InvisiblePlaywright 升级至 0.49.1、invisible-core 升级至 61.62.0；Byparr 私有 wheel 更新为 FastAPI 0.162.4、annotated-doc 0.0.6，并同步校验摘要。Python 锁文件更新 filelock 4.2.10、jsonpointer 3.11、markdown-it-py 4.3.0、regex 2026.11.9 和 soupsieve 4.1，保留解释器版本分支及 Python 3.11–3.14 支持。Playwright 1.62.0、trafilatura 2.2.0 和 pyee 13.0.1 保持不变。
+- 公式依赖更新为 minimatch 11.0.7、balanced-match 5.0.0、commander 15.1.0，后两项 overrides 仅作用于对应上游包。公式 workspace 要求 Node.js ≥22.12.0，按锁文件核对所有已安装依赖版本，并通过 `npm ci` 更新旧的传递依赖；Node 版本过低时给出可选后端提示，保留核心安装。
+
+- 在既有操作期限内等待新建的共享 Camoufox 页面注册到 Byparr 控制进程，修复文章与资产导航中跨进程页面事件的竞态。
 
 ## 7.4.2 - 2026-11-09
 

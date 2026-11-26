@@ -1,9 +1,10 @@
 """Shared test support; contains no collected tests."""
 
 from __future__ import annotations
-import re
-from tests.golden_criteria import golden_criteria_asset
 
+import re
+
+from tests.golden_criteria import golden_criteria_asset
 
 DOI = "10.1080/17538947.2022.2137254"
 

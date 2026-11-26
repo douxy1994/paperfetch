@@ -1,6 +1,6 @@
 """Native Invisible session and owner-thread execution of Byparr's solver.
 
-Invisible 0.47 owns its Python protocol transport. No Node bridge or second
+Invisible 0.58.0 owns its Python protocol transport. No Node bridge or second
 connection is used. The pinned async solver is compiled for the sync owner;
 only async/await and import bindings change, preserving its polling algorithm.
 """
@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import json
 import logging
 import os
-from pathlib import Path
+import secrets
 import time
+from pathlib import Path
 from types import ModuleType
 from urllib.parse import urlsplit
 
@@ -104,11 +106,6 @@ def start(owner, binary, runtime):
         },
     )
     owner._invisible_session = session
-    if os.name != "nt":
-        from invisible_core.juggler import connection
-        from .byparr_posix import spawn
-
-        connection._spawn_posix = spawn
     owner.browser = session.__enter__()
     owner.context = (
         owner.browser
@@ -121,9 +118,7 @@ def start(owner, binary, runtime):
     )
     original_state = owner.context.storage_state
 
-    def storage_state(*, path=None, **kwargs):
-        import json
-
+    def storage_state(**kwargs):
         state = original_state(**kwargs)
         origins = {}
         for page in owner.context.pages:
@@ -139,8 +134,6 @@ def start(owner, binary, runtime):
             except Exception:
                 continue
         state["origins"] = list(origins.values())
-        if path is not None:
-            Path(path).write_text(json.dumps(state))
         return state
 
     owner.context.storage_state = storage_state
@@ -150,7 +143,7 @@ def start(owner, binary, runtime):
     owner.diagnostics.update(
         engine="invisible",
         byparr_version="3.1.1",
-        invisible_playwright_version="0.47.1",
+        invisible_playwright_version="0.58.0",
     )
     if not owner.local_check and owner.native_profile is None:
         owner._restore_state()
@@ -160,8 +153,6 @@ def start(owner, binary, runtime):
 
 class Operation:
     def __init__(self, owner, page, timeout_ms, mode="html", action="navigate"):
-        import secrets
-
         self.owner, self.page = owner, page
         self.budget = PreparationBudget(timeout_ms / 1000, owner.runtime_context)
         self.operation = secrets.token_urlsafe(16)
@@ -381,8 +372,6 @@ class Operation:
         }
         self.owner.diagnostics.setdefault("byparr_navigations", []).append(record)
         if self.owner.work_dir is not None:
-            import json
-
             with (self.owner.work_dir / "operations.jsonl").open("a") as f:
                 f.write(json.dumps(record) + "\n")
 

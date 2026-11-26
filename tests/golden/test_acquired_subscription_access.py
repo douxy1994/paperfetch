@@ -3,17 +3,21 @@
 import json
 from types import SimpleNamespace
 from urllib.parse import unquote
-from bs4 import BeautifulSoup
+
 import pytest
+from bs4 import BeautifulSoup
+
+from paper_fetch.extraction.html.signals import HtmlExtractionFailure
 from paper_fetch.http import HttpTransport, RequestFailure
 from paper_fetch.providers import elsevier, iop
-from paper_fetch.extraction.html.signals import HtmlExtractionFailure
+from paper_fetch.tracing import trace_event
 from paper_fetch.xml_security import parse_xml
-from tests.golden_criteria import golden_criteria_asset
 from tests.block_fixtures import execute_block_fixture, iter_block_samples
+from tests.golden_criteria import golden_criteria_asset
 from tests.support.acquired_publisher_inputs import _record
 from tests.support.reviewed_block_provider_paths import _fetch_through_service
-
+from tests.support.trace import trace_facts
+from tests.support.transport import RecordedStreamTransport
 
 PREFIX = "acquisition/subscription-2026-09-15/"
 ELSEVIER_DOIS = (
@@ -108,7 +112,7 @@ def test_legacy_elsevier_real_full_view_failures_exhaust_current_api_waterfall(d
     assert len(responses) == 3
     calls = []
 
-    class CapturedTransport(HttpTransport):
+    class CapturedTransport(RecordedStreamTransport, HttpTransport):
         def request(self, method, url, **kwargs):
             record = responses[len(calls)]
             assert method == "GET"
@@ -138,7 +142,9 @@ def test_legacy_elsevier_real_full_view_failures_exhaust_current_api_waterfall(d
     assert not envelope.article.quality.has_fulltext
     assert envelope.article.quality.content_kind == "abstract_only"
     # Preserve the current error classification; do not relabel HTTP400 as 403.
-    assert "fulltext:elsevier_pdf_api_fail" in envelope.article.quality.source_trail
+    assert trace_facts(
+        trace_event("fulltext", "elsevier_pdf_api", "fail")
+    ) in trace_facts(envelope.article.trace)
 
 
 @pytest.mark.parametrize("doi", ELSEVIER_DOIS)

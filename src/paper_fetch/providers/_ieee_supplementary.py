@@ -6,9 +6,11 @@ import html as html_lib
 import json
 import re
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from collections.abc import Mapping
+
+from bs4 import BeautifulSoup, Tag
 
 from ..config import resolve_asset_download_concurrency
 from ..extraction.html import decode_html
@@ -28,11 +30,13 @@ from ..http import DEFAULT_FULLTEXT_TIMEOUT_SECONDS, RequestFailure
 from ..http.headers import header_value
 from ..models import AssetProfile
 from ..publisher_identity import normalize_doi
-from ..utils import empty_asset_results, normalize_text, strip_html_tags
 from ..runtime import RuntimeContext
+from ..utils import empty_asset_results, normalize_text, strip_html_tags
 from ._ieee_asset_memo import (
     cache_ieee_multimedia_assets,
     cached_ieee_multimedia_assets,
+)
+from ._ieee_asset_memo import (
     ieee_asset_key as _supplementary_asset_key,
 )
 from ._ieee_metadata import IeeeLandingAttempt, _landing_metadata_has_multimedia_scope
@@ -46,8 +50,6 @@ from ._ieee_url import (
     _is_ignored_ieee_asset_url,
 )
 from .browser_runtime.types import BrowserRuntimeConfig
-
-from bs4 import BeautifulSoup, Tag
 
 IEEE_SUPPLEMENTARY_SEMANTIC_TOKENS = (
     *GENERIC_SUPPLEMENTARY_TEXT_TOKENS,
@@ -470,25 +472,27 @@ def download_ieee_related_assets(
         and normalize_text(str(item.get("section") or "")).lower() != "supplementary"
     ]
     merged_metadata = (
-        content.merged_metadata if content is not None else raw_payload.merged_metadata
+        content.merged_metadata
+        if content is not None
+        else raw_payload.content.merged_metadata
     )
     article_id = (
         normalize_doi(str((merged_metadata or {}).get("doi") or doi or ""))
         or normalize_doi(doi)
         or normalize_text(str(metadata.get("title") or ""))
-        or raw_payload.source_url
+        or raw_payload.content.source_url
     )
     landing_or_source_url = normalize_text(
         str(
             (merged_metadata or {}).get("landing_page_url")
-            or raw_payload.source_url
+            or raw_payload.content.source_url
             or ""
         )
     )
     article_number = (
         _article_number_from_metadata(merged_metadata)
         or _article_number_from_metadata(metadata)
-        or _article_number_from_url(raw_payload.source_url)
+        or _article_number_from_url(raw_payload.content.source_url)
         or _article_number_from_url(landing_or_source_url)
     )
     canonical_landing_url = (

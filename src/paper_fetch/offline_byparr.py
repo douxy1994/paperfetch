@@ -5,14 +5,15 @@ from __future__ import annotations
 import platform
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .browser_runtime_policy import supported_platform
 from .config import resolve_user_data_dir
 from .providers.browser_runtime import byparr_preparation as preparation
 from .providers.browser_runtime.backends.byparr import DEFAULT_BYPARR_BACKEND
 from .providers.browser_runtime.byparr_manager import ByparrManager
-from .providers.browser_runtime.platforms import supported_platform
 from .providers.browser_runtime.types import BrowserRuntimeFailure
 
 if TYPE_CHECKING:
@@ -24,14 +25,10 @@ def local_check(env, runtime: Path):
         config = DEFAULT_BYPARR_BACKEND.load_runtime_config(
             env, provider="pnas", doi="probe://byparr/install"
         )
-        from dataclasses import replace
-
         config = replace(
             config,
             timeout_ms=120000,
             user_data_dir=Path(directory),
-            storage_state_path=None,
-            persist_storage_state=False,
         )
         manager = ByparrManager(config, local_check=True)
         try:
@@ -55,20 +52,8 @@ def prepare(
         interactive,
         system_dependencies,
     )  # Libraries are handled by shared browser preparation.
-    if setup.env.get("PAPER_FETCH_CHROME_BINARY_PATH", "").strip() or any(
-        key.startswith("PAPER_FETCH_")
-        and key.endswith("_BROWSER_BACKEND")
-        and value.strip().lower() == "flaresolverr"
-        for key, value in setup.env.items()
-    ):
-        setup.report(
-            "Byparr",
-            "not ready",
-            "FlareSolverr configuration was removed; select auto/byparr, remove PAPER_FETCH_CHROME_BINARY_PATH and use PAPER_FETCH_BROWSER_BINARY_PATH for Camoufox. See docs/browser-backends.md#migration.",
-        )
-        return
     if not supported_platform():
-        setup.report("Byparr", "skipped", "Unsupported Camoufox/Byparr platform")
+        setup.report("Byparr", "skipped", "Unsupported platform engine/Byparr platform")
         return
     if platform.python_implementation() != "CPython" or not (3, 11) <= sys.version_info[
         :2
@@ -93,7 +78,7 @@ def prepare(
         setup.report(
             "Byparr local launch",
             "checking",
-            "Shared Camoufox/about:blank only; budget 2 minutes",
+            "Selected platform engine/about:blank only; budget 2 minutes",
         )
         local_check(setup.env, runtime)
         setup.report("Byparr", "ready", "Byparr 3.1.1; shared page verified")

@@ -8,13 +8,14 @@ same read set, including the cross-worker canonical build envelope.
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
-from contextlib import contextmanager
-from functools import cache as _cache, wraps
 import json
 import os
-from pathlib import Path
 import sys
+from collections import defaultdict
+from contextlib import contextmanager
+from functools import cache as _cache
+from functools import wraps
+from pathlib import Path
 
 import pytest
 
@@ -200,6 +201,7 @@ def asset_role(path):
     if name in {
         "expected.json",
         "article.json",
+        "acceptance.json",
         "fetch.manifest.json",
         "provenance.json",
         "capture.json",

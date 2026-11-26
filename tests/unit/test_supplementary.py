@@ -5,7 +5,7 @@ from unittest import mock
 import pytest
 
 from paper_fetch import service
-from paper_fetch.mcp.fetch_cache import (
+from paper_fetch.delivery.fetch_cache import (
     FetchCache,
     cache_request_fingerprint,
     cached_payload_satisfies_request,
@@ -13,18 +13,19 @@ from paper_fetch.mcp.fetch_cache import (
     envelope_from_payload,
     request_cache_payload,
 )
-from paper_fetch.mcp.schemas import BatchFetchRequest, FetchPaperRequest
+from paper_fetch.delivery.requests import FetchPaperRequest
+from paper_fetch.models import RenderOptions
 from paper_fetch.providers.base import ProviderClient, ProviderFailure
-from paper_fetch.providers.supplementary import _xml_index
-from paper_fetch.providers.plos import PlosClient
-from paper_fetch.providers.springer import SpringerClient
-from paper_fetch.providers.science import ScienceClient
 from paper_fetch.providers.browser_runtime import BrowserFetchedHtml
 from paper_fetch.providers.browser_workflow.shared import default_browser_workflow_deps
+from paper_fetch.providers.plos import PlosClient
+from paper_fetch.providers.science import ScienceClient
+from paper_fetch.providers.springer import SpringerClient
+from paper_fetch.providers.supplementary import _xml_index
 from paper_fetch.runtime import RuntimeContext
+from paper_fetch.tracing import trace_event
 from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
 from paper_fetch.workflow.rendering import save_markdown_to_disk
-from paper_fetch.models import RenderOptions
 from tests.support._paper_fetch_support import RecordingTransport
 from tests.support.supplementary import DOI, META, URL, XML_URL, envelope, html_page
 
@@ -36,17 +37,6 @@ def response(url, body, content_type="text/html"):
         "headers": {"content-type": content_type},
         "body": body.encode(),
     }
-
-
-def test_targets_validate_and_batch_propagates():
-    assert FetchPaperRequest(query=DOI).target == "paper"
-    batch = BatchFetchRequest(queries=[DOI], target="supplementary", save_markdown=True)
-    assert batch.to_fetch_request(DOI).target == "supplementary"
-    assert batch.to_fetch_request(DOI).requested_modes() == {"markdown"}
-    with pytest.raises(ValueError):
-        FetchPaperRequest(query=DOI, target="data")
-    with pytest.raises(ValueError):
-        service.fetch_paper(DOI, target="data")
 
 
 def test_unsupported_provider_does_not_call_body():
@@ -177,6 +167,10 @@ def test_supplementary_acceptance(
     assert report.overall == overall
     assert report.asset.status == asset_status
     assert report.fetch.code == code
+    assert set(report.asset.issue_codes) <= set(report.provenance.warning_codes)
+    assert set(report.asset.failure_codes) <= set(report.provenance.failure_codes)
+    if any(not asset.get("path") for asset in assets):
+        assert "asset_not_archived" in report.provenance.warning_codes
 
 
 def test_index_save_and_cache_round_trip(tmp_path):
@@ -228,11 +222,11 @@ def test_index_save_and_cache_round_trip(tmp_path):
         )
 
 
-def test_target_cache_isolation_and_default_fingerprint_compatibility():
+def test_target_cache_isolation_has_explicit_request_target():
     paper = FetchPaperRequest(query=DOI)
     supplementary = FetchPaperRequest(query=DOI, target="supplementary")
     payload = request_cache_payload(paper)
-    assert "target" not in payload
+    assert payload["target"] == "paper"
     assert cache_request_fingerprint(DOI, payload) != cache_request_fingerprint(
         DOI, request_cache_payload(supplementary)
     )
@@ -271,6 +265,7 @@ def test_arxiv_ancillary_is_independent_of_html_pdf_and_source_archive():
 @pytest.mark.parametrize("broken", [False, True])
 def test_ieee_multimedia_discovery_failure_is_not_an_empty_result(broken):
     import json
+
     from paper_fetch.providers.ieee import IeeeClient
 
     doi = "10.1109/test.123"
@@ -398,3 +393,34 @@ def test_browser_discovery_preserves_failures_and_recovered_assets(
     if archive and has_attachment:
         assert result.assets[0]["path"] == "support.csv"
     assert transport.calls == []
+
+
+def test_supplementary_metadata_failure_keeps_resolved_doi_and_collected_trace(
+    monkeypatch,
+):
+    from paper_fetch.workflow import supplementary as workflow
+    from tests.support.fetch_fixtures import sample_resolved_query
+
+    resolved = sample_resolved_query(DOI)
+    event = trace_event("metadata", "crossref", "fail", code="not_supported")
+    monkeypatch.setattr(
+        workflow, "resolve_query_with_session_cache", lambda *a, **k: resolved
+    )
+
+    def fail(*args, context, **kwargs):
+        context.fetch_trace.append(event)
+        raise ProviderFailure("not_supported", "No metadata route")
+
+    monkeypatch.setattr(workflow, "fetch_metadata_for_resolved_query", fail)
+    with RuntimeContext(env={}, clients={}) as context:
+        with pytest.raises(service.PaperFetchFailure) as caught:
+            workflow.fetch_supplementary(
+                DOI,
+                strategy=service.FetchStrategy(),
+                context=context,
+                modes={"markdown"},
+                resolve_paper_fn=mock.Mock(),
+            )
+    assert caught.value.doi == DOI
+    assert event in caught.value.trace
+    assert caught.value.trace

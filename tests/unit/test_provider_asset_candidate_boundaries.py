@@ -6,8 +6,8 @@ from unittest import mock
 import pytest
 
 from paper_fetch.providers.acs import AcsClient
-from paper_fetch.providers.pnas import PnasClient
 from paper_fetch.providers.browser_runtime import BrowserRuntimeConfig
+from paper_fetch.providers.pnas import PnasClient
 from paper_fetch.runtime import RuntimeContext
 from tests.support._atypon_browser_workflow_provider_support import (
     AssetTransport,
@@ -163,7 +163,6 @@ def test_pnas_direct_download_precedes_browser_in_both_state_modes(
                 tmp_path,
                 True,
                 None,
-                state_mode=state_mode,
             )
         ),
         ensure_runtime_ready=mock.Mock(),

@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall
-
-from dataclasses import asdict, dataclass, replace
 import html
 import json
-from pathlib import PurePosixPath
-from typing import Any
-from collections.abc import Mapping, Sequence
 import re
 import urllib.parse
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
+from pathlib import PurePosixPath
+from typing import Any
 
 from ..config import build_publisher_user_agent, resolve_asset_download_concurrency
-from ..failure import FailureDiagnostics
 from ..extraction.html.assets import (
     FIGURE_KIND,
     SUPPLEMENTARY_KIND,
@@ -27,10 +24,11 @@ from ..extraction.html.assets import (
 from ..extraction.html.availability_policy import AvailabilityPolicy
 from ..extraction.html.landing import fetch_landing_html
 from ..extraction.html.provider_rules import ProviderFrontMatterRules, ProviderHtmlRules
+from ..failure import FailureDiagnostics
 from ..http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-    HttpTransport,
     PDF_MIME_TYPE,
+    HttpTransport,
     RequestFailure,
 )
 from ..http.headers import header_value
@@ -41,17 +39,16 @@ from ..models import (
     metadata_only_article,
 )
 from ..provider_catalog import (
-    BodyTextThresholds,
-    ProviderRouteSpec,
-    ProviderSpec,
     provider_body_text_thresholds,
 )
 from ..publisher_identity import normalize_doi
+from ..quality.access_boundary import propagate_paywall
 from ..reason_codes import NO_RESULT, OK, PDF_FALLBACK
 from ..runtime import RuntimeContext
-from ..tracing import download_marker, fulltext_marker, trace_from_markers
+from ..tracing import download_event, fulltext_event
 from ..utils import empty_asset_results, extend_unique, normalize_text
 from ._article_markdown_jats import assess_jats_body_availability, parse_jats_xml
+from ._definitions import PROVIDER_DEFINITIONS
 from ._payloads import build_provider_payload
 from ._pdf_common import (
     default_pdf_headers,
@@ -73,6 +70,8 @@ from .base import (
     map_request_failure,
     summarize_capability_status,
 )
+
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["frontiers"]
 
 FRONTIERS_HOST = "https://www.frontiersin.org"
 FRONTIERS_CANONICAL_ARTICLE_PATTERN = re.compile(
@@ -445,6 +444,60 @@ def _normalize_frontiers_extracted_assets(
     return normalized_assets, replacements
 
 
+def _retain_frontiers_supplementary_section(article) -> None:
+    """Keep filename identities under the author's original supplementary heading."""
+    from ..models import Section
+
+    attachments = [a for a in article.assets if a.kind == "supplementary"]
+    if not attachments:
+        return
+    sections = [s for s in article.sections if s.kind == "supplementary"]
+    # The JATS app-group adds its own listing. Rebuild that listing from the
+    # normalized/downloaded assets while retaining the author's source prose.
+    generated_labels = {"supplementary material"}
+    generated_labels.update(
+        value.casefold()
+        for asset in attachments
+        for value in (asset.heading, asset.source_href)
+        if value
+    )
+    for section in sections:
+        kept = []
+        for line in section.text.splitlines():
+            link = re.match(r"^- \[([^\]]+)\]\(", line)
+            if link is None or link[1].casefold() not in generated_labels:
+                kept.append(line)
+        section.text = "\n".join(kept).strip()
+    retained = next((s for s in sections if s.text), None)
+    if retained is None:
+        retained = (
+            sections[0]
+            if sections
+            else Section(
+                heading="Supplementary material", level=2, kind="supplementary", text=""
+            )
+        )
+        if not sections:
+            article.sections.append(retained)
+    entries = []
+    seen = set()
+    for asset in attachments:
+        identity = asset.anchor_key or asset.source_href or asset.original_url
+        if identity in seen:
+            continue
+        seen.add(identity)
+        name = asset.source_href or asset.heading
+        target = asset.path or asset.url or asset.original_url or asset.source_url
+        entry = f"- [{name}]({target})" if target else f"- {name}"
+        if asset.caption and asset.caption not in {name, asset.heading}:
+            entry += ": " + asset.caption
+        entries.append(entry)
+    retained.text = "\n\n".join(filter(None, [retained.text, "\n".join(entries)]))
+    article.sections = [
+        s for s in article.sections if s not in sections or s is retained or s.text
+    ]
+
+
 def _frontiers_figure_candidates(
     _transport, *, asset, user_agent, figure_page_fetcher=None
 ) -> list[str]:
@@ -721,7 +774,7 @@ class FrontiersClient(ProviderClient):
             },
             reason="Downloaded full text from the Frontiers public JATS XML route.",
             extracted_assets=normalized_assets,
-            trace_markers=[fulltext_marker(self.name, "ok", route="xml")],
+            trace_events=[fulltext_event(self.name, "ok", route="xml")],
         )
 
     def _fetch_pdf_payload(
@@ -782,9 +835,9 @@ class FrontiersClient(ProviderClient):
                 *pdf_fetch_result_warnings(pdf_result),
                 f"Frontiers XML route was not usable ({xml_failure_message}); used PDF fallback.",
             ],
-            trace_markers=[
-                fulltext_marker(self.name, "fail", route="xml"),
-                fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+            trace_events=[
+                fulltext_event(self.name, "fail", route="xml"),
+                fulltext_event(self.name, "ok", route=PDF_FALLBACK),
             ],
             needs_local_copy=True,
         )
@@ -881,10 +934,10 @@ class FrontiersClient(ProviderClient):
             combined.code,
             "Frontiers full-text routes were not usable. " + combined.message,
             warnings=combined.warnings,
-            source_trail=[
-                fulltext_marker(self.name, "fail", route="xml"),
-                fulltext_marker(self.name, "fail", route="pdf"),
-                *combined.source_trail,
+            trace=[
+                fulltext_event(self.name, "fail", route="xml"),
+                fulltext_event(self.name, "fail", route="pdf"),
+                *combined.trace,
             ],
         )
 
@@ -1044,7 +1097,7 @@ class FrontiersClient(ProviderClient):
             normalize_doi(str((merged_metadata or {}).get("doi") or doi or ""))
             or normalize_doi(doi)
             or normalize_text(str(metadata.get("title") or ""))
-            or raw_payload.source_url
+            or raw_payload.content.source_url
         )
         concurrency = resolve_asset_download_concurrency(context.env)
         results: list[Mapping[str, Any]] = []
@@ -1145,7 +1198,7 @@ class FrontiersClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_metadata = dict(
             merged_metadata if isinstance(merged_metadata, Mapping) else metadata
@@ -1157,8 +1210,7 @@ class FrontiersClient(ProviderClient):
             content.route_kind if content is not None else ""
         ).lower()
         trace = list(
-            raw_payload.trace
-            or trace_from_markers([fulltext_marker(self.name, "ok", route="xml")])
+            raw_payload.trace or [fulltext_event(self.name, "ok", route="xml")]
         )
         warnings = list(raw_payload.warnings)
         if asset_failures:
@@ -1226,6 +1278,8 @@ class FrontiersClient(ProviderClient):
         for asset in article.assets:
             if asset.kind == "supplementary" and not asset.path:
                 asset.url = asset.original_url or asset.source_url
+        if source == "frontiers_xml":
+            _retain_frontiers_supplementary_section(article)
         return article
 
     def describe_artifacts(
@@ -1252,9 +1306,7 @@ class FrontiersClient(ProviderClient):
             asset_failures=list(artifacts.asset_failures),
             allow_related_assets=False,
             text_only=not pdf_assets,
-            skip_trace=trace_from_markers(
-                [download_marker("frontiers_assets_skipped_text_only")]
-            )
+            skip_trace=[download_event("frontiers_assets_skipped_text_only")]
             if not pdf_assets
             else [],
         )
@@ -1265,53 +1317,9 @@ __all__ = ["FrontiersClient"]
 
 PROVIDER_BUNDLE = ProviderBundle(
     client_factory=FrontiersClient,
-    catalog=ProviderSpec(
-        name="frontiers",
-        display_name="Frontiers",
-        official=True,
-        domains=("www.frontiersin.org", "frontiersin.org"),
-        doi_prefixes=("10.3389/",),
-        publisher_aliases=(
-            "frontiers",
-            "frontiers media",
-            "frontiers media s.a.",
-            "frontiers media sa",
-        ),
-        asset_default="body",
-        probe_capability="routing_signal",
-        provider_managed_abstract_only=False,
-        status_order=18,
-        base_domains=("www.frontiersin.org",),
-        landing_path_templates=("/articles/{doi}/full",),
-        xml_path_templates=("/journals/{journal_slug}/articles/{doi}/xml",),
-        pdf_path_templates=(
-            "/journals/{journal_slug}/articles/{doi}/pdf",
-            "/articles/{doi}/pdf",
-        ),
-        emits_html_managed_marker=False,
-        html_capable=False,
-        xml_root_tags=("article",),
-        xml_file_tokens=("10.3389", "frontiers"),
-        body_text_thresholds=BodyTextThresholds(min_chars=1200),
-        routes=(
-            ProviderRouteSpec(name="metadata", kind="metadata"),
-            ProviderRouteSpec(name="xml", kind="xml"),
-            ProviderRouteSpec(
-                name="direct_pdf",
-                kind="pdf",
-                requires_pdf_conversion=True,
-            ),
-            ProviderRouteSpec(
-                name="assets",
-                kind="assets",
-                timeout_seconds=20,
-                concurrency=2,
-                transient_retries=2,
-            ),
-        ),
-    ),
+    catalog=_PROVIDER_DEFINITION.catalog,
     html_rules=ProviderHtmlRules(
-        name="frontiers",
+        name=_PROVIDER_DEFINITION.rules_name,
         front_matter=ProviderFrontMatterRules(
             exact_texts=(),
             contains_tokens=(),
@@ -1319,5 +1327,5 @@ PROVIDER_BUNDLE = ProviderBundle(
         ),
         availability=AvailabilityPolicy(name="frontiers"),
     ),
-    sources=("frontiers_xml", "frontiers_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
 )

@@ -5,20 +5,20 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import sys
 import tempfile
 import time
-from typing import Any
 import urllib.request
 import zipfile
+from pathlib import Path
+from typing import Any
 
 from filelock import FileLock, Timeout
 
+from ...browser_runtime_policy import BYPARR_MANIFEST_PATH as MANIFEST_PATH
+from .preparation import fetch_browser_preparation
 from .types import BrowserRuntimeFailure
-
-MANIFEST_PATH = Path(__file__).with_name("byparr-manifest.json")
 
 
 class PreparationBudget:
@@ -31,7 +31,9 @@ class PreparationBudget:
             self.context.raise_if_cancelled()
         remaining = self.deadline - time.monotonic()
         if self.context is not None:
-            remaining = min(remaining, self.context.remaining_seconds(remaining))
+            remaining = min(
+                remaining, self.context.browser_remaining_seconds(remaining)
+            )
         if remaining <= 0:
             raise BrowserRuntimeFailure(
                 "byparr_timeout",
@@ -246,8 +248,6 @@ def prepare_source(cache: Path, budget: PreparationBudget) -> Path:
 
 
 def prepare_components(cache: Path, budget: PreparationBudget) -> Path:
-    from .preparation import fetch_browser_preparation
-
     scope = fetch_browser_preparation.get()
     if scope is None:
         return prepare_source(cache, budget)

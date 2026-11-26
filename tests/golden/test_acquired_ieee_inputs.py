@@ -4,29 +4,30 @@ import html
 import json
 from dataclasses import asdict
 from pathlib import Path
-from unittest import mock
 from urllib.parse import urljoin
-from bs4 import BeautifulSoup
+
 import pymupdf
 import pytest
-from paper_fetch.providers import ieee
-from paper_fetch.providers import _ieee_html
-from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
+from bs4 import BeautifulSoup
+
 from paper_fetch.extraction.html.assets import (
-    AssetDownloadOptions,
     FIGURE_KIND,
+    AssetDownloadOptions,
     download_assets,
 )
+from paper_fetch.providers import _ieee_html, ieee
 from paper_fetch.providers._ieee_metadata import (
     IeeeLandingAttempt,
     fetch_ieee_reference_metadata,
 )
+from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
 from paper_fetch.runtime import RuntimeContext
+from paper_fetch.tracing import trace_event
 from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
+from tests.golden_criteria import golden_criteria_asset, golden_criteria_sample_for_doi
 from tests.support._paper_fetch_support import RecordingTransport, build_envelope
 from tests.support.acquired_publisher_inputs import _record, _response
-from tests.golden_criteria import golden_criteria_asset, golden_criteria_sample_for_doi
-
+from tests.support.trace import trace_facts
 
 DOI = "10.1109/ACCESS.2024.3352924"
 TITLE = (
@@ -169,10 +170,6 @@ def test_captured_stamp_pdf_current_provider_and_final_article():
     # HTML failure is injected; the PDF candidate is bound to the real stamp.
     with (
         RuntimeContext(env={}, transport=transport) as context,
-        mock.patch(
-            "paper_fetch.providers._pdf_fallback._build_cookie_seeded_opener",
-            return_value=None,
-        ),
     ):
         payload = client._fetch_pdf_payload(
             landing,
@@ -186,7 +183,9 @@ def test_captured_stamp_pdf_current_provider_and_final_article():
     rendered = article.to_ai_markdown(include_refs="all", max_tokens="full_text")
     assert "NDPmulator" in rendered
     assert payload.content.markdown_text in rendered
-    assert "fulltext:ieee_pdf_fallback_ok" in article.quality.source_trail
+    assert trace_facts(
+        trace_event("fulltext", "ieee_pdf_fallback", "ok")
+    ) in trace_facts(article.trace)
     acceptance = evaluate_fetch_acceptance(
         build_envelope(article), asset_profile="none", doi=DOI, expected_doi=DOI
     )

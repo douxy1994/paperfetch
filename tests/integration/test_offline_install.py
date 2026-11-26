@@ -1,20 +1,23 @@
 from __future__ import annotations
+
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
-import shutil
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
+
 import pytest
-from tests.support._installer_support import write_executable as _write_executable
 from scripts.skill_integrity import build_skill_bundle_manifest
 
+from tests.support._installer_support import write_executable as _write_executable
+from tests.support._installer_support import write_posix_command_wrappers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LINUX_INSTALLER = REPO_ROOT / "install-offline.sh"
@@ -89,7 +92,7 @@ def _fake_python_script(
 
     if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "paper_fetch.offline_setup" ]]; then
       printf 'POST_INSTALL_SETUP %s\\n' "$*"
-      if [[ "$*" == *'--prepare-browsers all'* ]]; then
+      if [[ "$*" == *'--prepare-browsers'* ]]; then
         result_path=""
         while (( $# )); do
           if [[ "$1" == '--result' ]]; then result_path="$2"; break; fi
@@ -178,11 +181,6 @@ def _fake_python_script(
     exit 0
     SH
       chmod +x "$venv_dir/bin/paper-fetch"
-      cat > "$venv_dir/bin/paper-fetch-mcp" <<'SH'
-    #!/usr/bin/env bash
-    exit 0
-    SH
-      chmod +x "$venv_dir/bin/paper-fetch-mcp"
       exit 0
     fi
 
@@ -291,7 +289,7 @@ class OfflineInstallTests(unittest.TestCase):
             bundle / "runtime" / "site-packages" / "camoufox" / "__init__.py", "\n"
         )
         _write_executable(
-            bundle / "runtime" / "site-packages" / "playwright" / "driver" / "node",
+            bundle / "runtime" / "node" / "bin" / "node",
             "#!/usr/bin/env bash\nexit 0\n",
         )
         _write_executable(
@@ -307,9 +305,6 @@ class OfflineInstallTests(unittest.TestCase):
         _write_executable(
             bundle / "bin" / "paper-fetch",
             '#!/usr/bin/env bash\nif [[ "${1:-}" == "--help" ]]; then exit 0; fi\nexit 0\n',
-        )
-        _write_executable(
-            bundle / "bin" / "paper-fetch-mcp", "#!/usr/bin/env bash\nexit 0\n"
         )
         _write_executable(
             bundle / "bin" / "paper-fetch-install-formula-tools",
@@ -447,7 +442,7 @@ class OfflineInstallTests(unittest.TestCase):
                 },
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("--prepare-browsers all", result.stdout)
+            self.assertIn("--prepare-browsers", result.stdout)
             self.assertIn("--non-interactive", result.stdout)
             self.assertEqual(marker.read_text(), "keep")
             self.assertTrue((install_root / "offline.env").exists())
@@ -489,7 +484,7 @@ class OfflineInstallTests(unittest.TestCase):
                 f'PAPER_FETCH_IMAGE_TOOLS_DIR="{bundle / "image-tools"}"', offline_env
             )
             self.assertIn(
-                f'MATHML_TO_LATEX_NODE_BIN="{bundle / "runtime" / "site-packages" / "playwright" / "driver" / "node"}"',
+                f'MATHML_TO_LATEX_NODE_BIN="{bundle / "runtime" / "node" / "bin" / "node"}"',
                 offline_env,
             )
             self.assertIn('PYTHONUTF8="1"', offline_env)
@@ -500,7 +495,7 @@ class OfflineInstallTests(unittest.TestCase):
                 f"{fake_bin / 'python3'}\n",
             )
             self.assertIn(
-                "Default browser backend: Byparr + managed Camoufox for all browser providers (headless: true)",
+                "Default browser backend: Byparr + platform engine for all browser providers (headless: true)",
                 result.stdout,
             )
 
@@ -614,14 +609,125 @@ class OfflineInstallTests(unittest.TestCase):
                     self.assertEqual(installed.returncode, 0, installed.stderr)
                     self.assertEqual((target / "SKILL.md").read_bytes(), original)
                     self.assertFalse((target / "stale.md").exists())
-                    self.assertFalse(legacy.exists())
+                    self.assertTrue(legacy.exists())
                 _write_file(legacy / "SKILL.md", "legacy\n")
                 removed = self._run_installer(
                     bundle, fake_bin, home, "--uninstall", install_dir=install_root
                 )
                 self.assertEqual(removed.returncode, 0, removed.stderr)
                 self.assertFalse(target.exists())
-                self.assertFalse(legacy.exists())
+                self.assertTrue(legacy.exists())
+
+    def test_managed_user_launcher_runs_without_activation_and_is_uninstalled(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            bundle, fake_bin, home = self._create_bundle(root)
+            write_posix_command_wrappers(bundle)
+            _write_checksums(bundle)
+            install_root = root / 'runtime $HOME `test` "quoted"'
+            launcher = home / ".local/bin/paper-fetch"
+            interpreter = root / "recording-interpreter"
+            _write_executable(interpreter, '#!/bin/sh\nprintf "%s\\n" "$PATH" "$@"\n')
+
+            installed = self._run_installer(
+                bundle,
+                fake_bin,
+                home,
+                "--skip-browser-prepare",
+                install_dir=install_root,
+            )
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertTrue(launcher.is_file())
+            self.assertFalse(launcher.is_symlink())
+            self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(
+                launcher.read_text(encoding="utf-8").splitlines()[:3],
+                [
+                    "#!/usr/bin/env bash",
+                    "# BEGIN paper-fetch offline managed",
+                    "# paper-fetch-user-launcher-v1",
+                ],
+            )
+            for entrypoint in (launcher, install_root / "bin/paper-fetch"):
+                with self.subTest(entrypoint=entrypoint):
+                    result = subprocess.run(
+                        [str(entrypoint), "--query", "two words"],
+                        env={
+                            "HOME": str(home),
+                            "PATH": "/usr/bin:/bin",
+                            "PAPER_FETCH_OFFLINE_PYTHON_BIN": str(interpreter),
+                        },
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    bundled_path = ":".join(
+                        str(install_root / part)
+                        for part in ("bin", "formula-tools/bin", "image-tools/bin")
+                    )
+                    path, *args = result.stdout.splitlines()
+                    self.assertEqual(path, f"{bundled_path}:/usr/bin:/bin")
+                    self.assertEqual(args[-2:], ["--query", "two words"])
+
+            removed = self._run_installer(
+                bundle,
+                fake_bin,
+                home,
+                "--uninstall",
+                "--python",
+                str(root / "missing-python"),
+                install_dir=install_root,
+            )
+            self.assertEqual(removed.returncode, 0, removed.stderr)
+            self.assertFalse(launcher.exists())
+            self.assertFalse(launcher.is_symlink())
+
+    def test_launcher_management_preserves_unowned_files_and_symlinks(self) -> None:
+        for component in (None, ".local/bin/paper-fetch", ".local/bin", ".local"):
+            with (
+                self.subTest(component=component),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                root = Path(tmpdir)
+                bundle, fake_bin, home = self._create_bundle(root)
+                launcher = home / ".local/bin/paper-fetch"
+                symlink = home / component if component else None
+                outside = root / "outside"
+                if symlink is not None:
+                    symlink.parent.mkdir(parents=True, exist_ok=True)
+                    is_directory = symlink != launcher
+                    if is_directory:
+                        outside.mkdir()
+                    symlink.symlink_to(outside, target_is_directory=is_directory)
+
+                marker = "# BEGIN paper-fetch offline managed"
+                content = (
+                    f"#!/usr/bin/env bash\n{marker}\n"
+                    '# paper-fetch-user-launcher-v1\nexec "/custom/bin/paper-fetch" "$@"\n'
+                    "# END paper-fetch offline managed\necho user-owned\n"
+                    if symlink is None
+                    else f"{marker}\n"
+                )
+                _write_file(outside if symlink == launcher else launcher, content)
+
+                installed = self._run_installer(
+                    bundle, fake_bin, home, "--skip-browser-prepare"
+                )
+                self.assertEqual(installed.returncode, 0, installed.stderr)
+                self.assertIn(f"Skipping {launcher}", installed.stderr)
+                self.assertEqual(launcher.read_text(encoding="utf-8"), content)
+                if symlink is not None:
+                    self.assertEqual(symlink.readlink(), outside)
+
+                removed = self._run_installer(bundle, fake_bin, home, "--uninstall")
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertEqual(launcher.read_text(encoding="utf-8"), content)
+                if symlink is not None:
+                    self.assertEqual(symlink.readlink(), outside)
 
     def test_install_dir_upgrade_cleans_old_payload_and_preserves_offline_env(
         self,
@@ -647,6 +753,7 @@ class OfflineInstallTests(unittest.TestCase):
 
                     # BEGIN paper-fetch offline managed
                     PAPER_FETCH_DOWNLOAD_DIR="/old/downloads"
+                    MATHML_TO_LATEX_NODE_BIN="/old/runtime/site-packages/playwright/driver/node"
                     # END paper-fetch offline managed
                     """
                 ).lstrip(),
@@ -700,6 +807,13 @@ class OfflineInstallTests(unittest.TestCase):
             self.assertIn('ELSEVIER_API_KEY="secret"', offline_env)
             self.assertIn('USER_NOTE="keep"', offline_env)
             self.assertNotIn("/old/downloads", offline_env)
+            self.assertNotIn(
+                "/old/runtime/site-packages/playwright/driver/node", offline_env
+            )
+            for key in ("MATHML_TO_LATEX_NODE_BIN", "PLAYWRIGHT_NODEJS_PATH"):
+                self.assertIn(
+                    f'{key}="{install_root / "runtime/node/bin/node"}"', offline_env
+                )
             self.assertIn(
                 f'PAPER_FETCH_DOWNLOAD_DIR="{install_root / "downloads"}"', offline_env
             )
@@ -1045,9 +1159,10 @@ exec /bin/mv "$@"
             self.assertNotIn("CLOAKBROWSER_", offline_env)
             self.assertIn('PAPER_FETCH_BROWSER_HEADLESS="false"', offline_env)
             self.assertIn(
-                "Default browser backend: Camoufox (headless: false)", result.stdout
+                "Default browser backend: Byparr + platform engine (headless: false)",
+                result.stdout,
             )
-            self.assertIn("--prepare-browsers all", result.stdout)
+            self.assertIn("--prepare-browsers", result.stdout)
 
     def test_macos_host_below_manifest_minimum_is_rejected_before_writes(
         self,
@@ -1214,6 +1329,8 @@ exec /bin/mv "$@"
             self.assertFalse((home / ".zshrc").exists())
             self.assertFalse((home / ".codex").exists())
             self.assertFalse((home / ".agents").exists())
+            self.assertFalse((home / ".local/bin").exists())
+            self.assertFalse((home / ".local/bin").is_symlink())
 
     def test_macos_checksum_failure_precedes_quarantine_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1225,9 +1342,7 @@ exec /bin/mv "$@"
                 uname_kernel="Darwin",
                 uname_machine="arm64",
             )
-            quarantined_node = (
-                bundle / "runtime" / "site-packages" / "playwright" / "driver" / "node"
-            )
+            quarantined_node = bundle / "runtime" / "node" / "bin" / "node"
             quarantined_node.write_text("tampered\n", encoding="utf-8")
             install_root = root / "installed"
 
@@ -1404,7 +1519,7 @@ exec /bin/mv "$@"
             self.assertIn('USER_NOTE="keep"', uninstalled_env)
             self.assertNotIn("# BEGIN paper-fetch offline managed", uninstalled_env)
 
-    def test_cli_registration_uses_offline_env_with_headless_without_legacy_browser_paths(
+    def test_cli_skill_install_does_not_register_protocol_services(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1417,39 +1532,36 @@ exec /bin/mv "$@"
             result = self._run_installer(bundle, fake_bin, home)
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            calls = [
-                line.split("\t")
-                for line in cli_log.read_text(encoding="utf-8").splitlines()
-            ]
-            codex_add = next(
-                call for call in calls if call[:3] == ["codex", "mcp", "add"]
+            self.assertFalse(cli_log.exists())
+            self.assertTrue(
+                (home / ".agents/skills/paper-fetch-skill/SKILL.md").is_file()
             )
-            self.assertIn(f"PAPER_FETCH_ENV_FILE={bundle / 'offline.env'}", codex_add)
-            self.assertIn(
-                f"MATHML_TO_LATEX_NODE_BIN={bundle / 'runtime' / 'site-packages' / 'playwright' / 'driver' / 'node'}",
-                codex_add,
+
+    def test_install_and_uninstall_preserve_codex_config_files_untouched(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bundle, fake_bin, home = self._create_bundle(root)
+            default = home / ".codex" / "config.toml"
+            _write_file(default, "# untouched default config\n")
+            active_home = root / "active codex"
+            active = active_home / "config.toml"
+            active_content = (
+                '# keep active content\n[mcp_servers.custom]\ncommand="keep"\n'
             )
-            self.assertIn(
-                f"PAPER_FETCH_IMAGE_TOOLS_DIR={bundle / 'image-tools'}", codex_add
+            _write_file(active, active_content)
+            env = {"CODEX_HOME": str(active_home)}
+            installed = self._run_installer(bundle, fake_bin, home, extra_env=env)
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertEqual(active.read_text(), active_content)
+            self.assertEqual(default.read_text(), "# untouched default config\n")
+            removed = self._run_installer(
+                bundle, fake_bin, home, "--uninstall", extra_env=env
             )
-            self.assertIn("PAPER_FETCH_BROWSER_HEADLESS=true", codex_add)
-            self.assertFalse(
-                any(arg.startswith("CLOAKBROWSER_BINARY_PATH=") for arg in codex_add)
-            )
-            self.assertFalse(
-                any("PLAYWRIGHT_BROWSERS_PATH" in arg for arg in codex_add)
-            )
-            claude_add = next(
-                call for call in calls if call[:3] == ["claude", "mcp", "add"]
-            )
-            self.assertIn("-s", claude_add)
-            self.assertIn("user", claude_add)
-            self.assertIn("--", claude_add)
-            self.assertLess(claude_add.index("--"), claude_add.index("paper-fetch"))
-            self.assertIn(f"PAPER_FETCH_ENV_FILE={bundle / 'offline.env'}", claude_add)
-            self.assertIn(
-                f"PAPER_FETCH_IMAGE_TOOLS_DIR={bundle / 'image-tools'}", claude_add
-            )
+            self.assertEqual(removed.returncode, 0, removed.stderr)
+            self.assertEqual(active.read_text(), active_content)
+            self.assertEqual(default.read_text(), "# untouched default config\n")
 
     def test_missing_codex_cli_writes_config_toml_with_headless_without_browser_paths(
         self,
@@ -1460,74 +1572,75 @@ exec /bin/mv "$@"
             result = self._run_installer(bundle, fake_bin, home)
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            config = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
-            self.assertIn("# BEGIN paper-fetch installer managed", config)
-            self.assertIn("[mcp_servers.paper-fetch]", config)
-            self.assertIn(f'PAPER_FETCH_ENV_FILE = "{bundle / "offline.env"}"', config)
-            self.assertIn('MATHML_TO_LATEX_NODE_BIN = "', config)
-            self.assertIn(
-                f'PAPER_FETCH_IMAGE_TOOLS_DIR = "{bundle / "image-tools"}"', config
-            )
-            self.assertIn('PAPER_FETCH_BROWSER_HEADLESS = "true"', config)
-            self.assertNotIn("CLOAKBROWSER_BINARY_PATH", config)
-            self.assertNotIn("PLAYWRIGHT_BROWSERS_PATH", config)
-
-    def test_antigravity_mcp_config_uses_manifest_env_keys_and_preserves_existing_servers(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            bundle, fake_bin, home = self._create_bundle(root)
-            antigravity_home = home / ".gemini" / "antigravity-cli"
-            _write_file(
-                antigravity_home / "mcp_config.json",
-                json.dumps({"mcpServers": {"keep-server": {"command": "keep"}}}),
-            )
-
-            result = self._run_installer(bundle, fake_bin, home)
-
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((home / ".codex/config.toml").exists())
             self.assertTrue(
-                (
-                    antigravity_home / "skills" / "paper-fetch-skill" / "SKILL.md"
-                ).exists()
+                (home / ".agents/skills/paper-fetch-skill/SKILL.md").is_file()
             )
-            data = json.loads(
-                (antigravity_home / "mcp_config.json").read_text(encoding="utf-8")
+
+    def test_reused_env_is_the_unactivated_default_until_normal_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            bundle, fake_bin, home = self._create_bundle(root)
+            write_posix_command_wrappers(bundle)
+            _write_checksums(bundle)
+            reused_env = root / 'shared $USER `test` "quoted" }' / "offline.env"
+            _write_file(reused_env, "ELSEVIER_API_KEY=existing\n")
+            install_root = root / "installed"
+            interpreter = root / "recording-interpreter"
+            _write_executable(
+                interpreter, '#!/bin/sh\nprintf "%s\\n" "$PAPER_FETCH_ENV_FILE"\n'
             )
-            servers = data["mcpServers"]
-            self.assertIn("keep-server", servers)
-            entry = servers["paper-fetch"]
-            self.assertEqual(
-                entry["command"], str(bundle / "runtime" / "paper-fetch-python")
+            marker = install_root / "runtime/default-env-file"
+            launchers = (
+                home / ".local/bin/paper-fetch",
+                install_root / "bin/paper-fetch",
             )
-            self.assertEqual(
-                entry["args"], ["-X", "utf8", "-m", "paper_fetch.mcp.server"]
+
+            def assert_launchers(expected, **overrides):
+                for launcher in launchers:
+                    with self.subTest(launcher=launcher, expected=expected):
+                        result = subprocess.run(
+                            [str(launcher), "--help"],
+                            env={
+                                "HOME": str(home),
+                                "PATH": "/usr/bin:/bin",
+                                "PAPER_FETCH_OFFLINE_PYTHON_BIN": str(interpreter),
+                                **overrides,
+                            },
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout, f"{expected}\n")
+
+            reused = self._run_installer(
+                bundle,
+                fake_bin,
+                home,
+                "--skip-browser-prepare",
+                "--reuse-env-file",
+                str(reused_env),
+                install_dir=install_root,
             )
-            manifest = json.loads(
-                (REPO_ROOT / "installer" / "manifest.json").read_text(encoding="utf-8")
+            self.assertEqual(reused.returncode, 0, reused.stderr)
+            self.assertEqual(marker.read_text(), f"{reused_env}\n")
+            assert_launchers(reused_env)
+            override = str(root / "override.env")
+            assert_launchers(override, PAPER_FETCH_ENV_FILE=override)
+
+            upgraded = self._run_installer(
+                bundle,
+                fake_bin,
+                home,
+                "--skip-browser-prepare",
+                install_dir=install_root,
             )
-            self.assertEqual(set(entry["env"]), set(manifest["mcp"]["env_keys"]))
-            self.assertEqual(entry["env"]["PYTHONUTF8"], "1")
-            self.assertEqual(entry["env"]["PYTHONIOENCODING"], "utf-8")
-            self.assertEqual(
-                entry["env"]["PAPER_FETCH_ENV_FILE"], str(bundle / "offline.env")
-            )
-            self.assertEqual(
-                entry["env"]["PAPER_FETCH_IMAGE_TOOLS_DIR"],
-                str(bundle / "image-tools"),
-            )
-            self.assertEqual(
-                entry["env"]["MATHML_TO_LATEX_NODE_BIN"],
-                str(
-                    bundle
-                    / "runtime"
-                    / "site-packages"
-                    / "playwright"
-                    / "driver"
-                    / "node"
-                ),
-            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+            self.assertFalse(marker.exists())
+            assert_launchers(install_root / "offline.env")
+            self.assertEqual(reused_env.read_text(), "ELSEVIER_API_KEY=existing\n")
 
     def test_reuse_env_file_keeps_file_untouched_and_activate_script_sets_runtime_dirs(
         self,
@@ -1580,14 +1693,7 @@ exec /bin/mv "$@"
                     str(reused_env),
                     str(bundle / "downloads"),
                     str(bundle / "image-tools"),
-                    str(
-                        bundle
-                        / "runtime"
-                        / "site-packages"
-                        / "playwright"
-                        / "driver"
-                        / "node"
-                    ),
+                    str(bundle / "runtime" / "node" / "bin" / "node"),
                     "1",
                     "utf-8",
                     sentinel,
@@ -1623,14 +1729,7 @@ exec /bin/mv "$@"
                         str(reused_env),
                         str(bundle / "downloads"),
                         str(bundle / "image-tools"),
-                        str(
-                            bundle
-                            / "runtime"
-                            / "site-packages"
-                            / "playwright"
-                            / "driver"
-                            / "node"
-                        ),
+                        str(bundle / "runtime" / "node" / "bin" / "node"),
                         "1",
                         "utf-8",
                         sentinel,
@@ -1682,14 +1781,7 @@ exec /bin/mv "$@"
                 [
                     "hello world",
                     sentinel,
-                    str(
-                        bundle
-                        / "runtime"
-                        / "site-packages"
-                        / "playwright"
-                        / "driver"
-                        / "node"
-                    ),
+                    str(bundle / "runtime" / "node" / "bin" / "node"),
                     "1",
                     "utf-8",
                 ],
@@ -1794,7 +1886,6 @@ exec /bin/mv "$@"
                     {
                         "mcpServers": {
                             "keep-server": {"command": "keep"},
-                            "paper-fetch": {"command": "old", "args": []},
                         }
                     }
                 )
@@ -1853,9 +1944,13 @@ exec /bin/mv "$@"
             )
             calls = [
                 line.split("\t")
-                for line in cli_log.read_text(encoding="utf-8").splitlines()
+                for line in (
+                    cli_log.read_text(encoding="utf-8").splitlines()
+                    if cli_log.exists()
+                    else []
+                )
             ]
-            self.assertIn(["codex", "mcp", "remove", "paper-fetch"], calls)
+            self.assertFalse(any(call[:2] == ["codex", "mcp"] for call in calls))
             self.assertFalse(any(call[:3] == ["codex", "mcp", "add"] for call in calls))
             self.assertIn("Install directory was left in place", result.stdout)
 
@@ -2254,7 +2349,7 @@ def test_installer_browser_results_follow_current_run(tmp_path, target, mode, ex
         assert result.stdout.count("POST_INSTALL_SETUP") == 1
         assert "Browser preparation results:" in result.stdout
     if expected == "not ready":
-        assert "--prepare-browsers all" in result.stdout.split("Retry:", 1)[1]
+        assert "--prepare-browsers" in result.stdout.split("Retry:", 1)[1]
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
@@ -2316,3 +2411,116 @@ def test_windows_texmath_python_smoke_captures_both_streams(tmp_path, exit_code)
         assert "TEXMATH_STDOUT" in result.stderr and "TEXMATH_STDERR" in result.stderr
     else:
         assert result.stdout == result.stderr == ""
+
+
+def test_linux_default_ignores_path_python(tmp_path):
+    harness = OfflineInstallTests()
+    system_python = Path("/usr/bin/python3")
+    if not system_python.is_file() or platform.system() != "Linux":
+        pytest.skip("Linux system Python required")
+    version = subprocess.check_output(
+        [
+            str(system_python),
+            "-I",
+            "-c",
+            'import sys; print(".".join(map(str, sys.version_info[:3])))',
+        ],
+        text=True,
+    ).strip()
+    if not (3, 11) <= tuple(map(int, version.split(".")[:2])) <= (3, 14):
+        pytest.skip("System Python outside offline support range")
+    bundle, fake_bin, home = harness._create_bundle(tmp_path, python_version=version)
+    _write_executable(fake_bin / "python3", "#!/usr/bin/env bash\nexit 91\n")
+    result = harness._run_installer(
+        bundle,
+        fake_bin,
+        home,
+        "--non-interactive",
+        "--skip-browser-prepare",
+        extra_env={"PAPER_FETCH_OFFLINE_PYTHON_BIN": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (bundle / "runtime/python-bin").read_text() == "/usr/bin/python3\n"
+
+
+def test_macos_default_uses_path_python(tmp_path):
+    harness = OfflineInstallTests()
+    bundle, fake_bin, home = harness._create_bundle(
+        tmp_path,
+        target_platform="macos",
+        target_arch="arm64",
+        uname_kernel="Darwin",
+        uname_machine="arm64",
+    )
+    result = harness._run_installer(
+        bundle,
+        fake_bin,
+        home,
+        "--non-interactive",
+        "--skip-browser-prepare",
+        extra_env={"PAPER_FETCH_OFFLINE_PYTHON_BIN": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (bundle / "runtime/python-bin").read_text() == f"{fake_bin / 'python3'}\n"
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--python"], "--python requires an interpreter"),
+        (["--python="], "--python requires an interpreter"),
+        (["--python", "--non-interactive"], "--python requires an interpreter"),
+        (["--python", "/missing/python"], "Python executable not found"),
+    ],
+)
+def test_invalid_python_option_does_not_install(tmp_path, args, message):
+    harness = OfflineInstallTests()
+    bundle, fake_bin, home = harness._create_bundle(tmp_path)
+    destination = tmp_path / "installed"
+    result = harness._run_installer(
+        bundle, fake_bin, home, *args, install_dir=destination
+    )
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not destination.exists()
+
+
+def test_explicit_python_command_mismatch_does_not_install(tmp_path):
+    harness = OfflineInstallTests()
+    bundle, fake_bin, home = harness._create_bundle(
+        tmp_path, manifest_python_tag="cp314"
+    )
+    destination = tmp_path / "installed"
+    result = harness._run_installer(
+        bundle,
+        fake_bin,
+        home,
+        "--python",
+        "python3",
+        install_dir=destination,
+    )
+    assert result.returncode != 0
+    assert "bundle requires CPython cp314" in result.stderr
+    assert "--python" in result.stderr
+    assert str(fake_bin / "python3") in result.stderr
+    assert not destination.exists()
+
+
+def test_non_executable_python_does_not_install(tmp_path):
+    harness = OfflineInstallTests()
+    bundle, fake_bin, home = harness._create_bundle(tmp_path)
+    interpreter = tmp_path / "not executable"
+    interpreter.write_text("not a Python executable\n")
+    destination = tmp_path / "installed"
+    result = harness._run_installer(
+        bundle,
+        fake_bin,
+        home,
+        "--python",
+        str(interpreter),
+        install_dir=destination,
+    )
+    assert result.returncode != 0
+    assert str(interpreter) in result.stderr
+    assert "--python" in result.stderr
+    assert not destination.exists()

@@ -3,7 +3,7 @@ title: "Concurrent Increases in Leaf Temperature With Light Accelerate Photosynt
 authors: "Hui-Xing Kang, Xin-Guang Zhu, Wataru Yamori, Yan-Hong Tang"
 journal: "Frontiers in Plant Science"
 doi: "10.3389/fpls.2020.01216"
-published: "07 08 2020"
+publication_dates: [{"kind": "online", "value": "2020-08-07", "source": "jats:pub-date:epub"}, {"kind": "collection", "value": "2020", "source": "jats:pub-date:collection"}]
 source: "frontiers_xml"
 has_fulltext: true
 content_kind: "fulltext"
@@ -291,9 +291,12 @@ We thank Kouki Hikosaka for his constructive comments and stimulating discussion
 
 The Supplementary Material for this article can be found online at: [https://www.frontiersin.org/articles/10.3389/fpls.2020.01216/full#supplementary-material](https://www.frontiersin.org/articles/10.3389/fpls.2020.01216/full#supplementary-material)
 
-## Supplementary Materials
-
-- [Supplementary material (Table_1.docx)](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
+- [Table_1.docx](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
+- [Table_2.docx](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
+- [Table_3.docx](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
+- [Table_4.docx](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
+- [Table_5.docx](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
+- [Table_6.docx](https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2020.01216/full#supplementary-material)
 
 ## References (56 total, showing 56)
 

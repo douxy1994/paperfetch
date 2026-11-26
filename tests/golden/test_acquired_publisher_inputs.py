@@ -1,27 +1,30 @@
 """Replay 2026-09-14 response bytes, preserving endpoint and evidence limits."""
 
-from tests.support.acquired_publisher_inputs import _record, _response
 import json
-from unittest import mock
+
 import pymupdf
 import pytest
+
 from paper_fetch.extraction.html.assets import (
-    AssetDownloadOptions,
     FIGURE_KIND,
+    AssetDownloadOptions,
     download_assets,
 )
 from paper_fetch.extraction.html.signals import HtmlExtractionFailure
 from paper_fetch.http import RequestFailure
-from paper_fetch.providers import elsevier, frontiers, springer
-from paper_fetch.providers.base import ProviderFailure
-from paper_fetch.providers._iop_html import extract_supplementary_data_assets
-from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
-from paper_fetch.service import build_fetch_envelope
 from paper_fetch.models import RenderOptions
+from paper_fetch.providers import elsevier, frontiers, springer
+from paper_fetch.providers._iop_html import extract_supplementary_data_assets
+from paper_fetch.providers.base import ProviderFailure
+from paper_fetch.service import build_fetch_envelope
+from paper_fetch.tracing import trace_event
+from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
 from tests.golden_corpus import golden_corpus_fixture_for_doi
 from tests.golden_criteria import golden_criteria_asset
-from tests.support._paper_fetch_support import RecordingTransport, FixtureHtmlTransport
+from tests.support._paper_fetch_support import FixtureHtmlTransport, RecordingTransport
+from tests.support.acquired_publisher_inputs import _record, _response
 from tests.support.reviewed_block_provider_paths import _fetch_through_service
+from tests.support.trace import trace_facts
 
 
 def test_elsevier_open_access_pdf_api_complete_response_and_article():
@@ -50,7 +53,9 @@ def test_elsevier_open_access_pdf_api_complete_response_and_article():
         payload,
     )
     assert article.quality.has_fulltext
-    assert "fulltext:elsevier_pdf_api_ok" in article.quality.source_trail
+    assert trace_facts(
+        trace_event("fulltext", "elsevier_pdf_api", "ok")
+    ) in trace_facts(article.trace)
     envelope = build_fetch_envelope(
         article,
         modes={"article", "markdown"},
@@ -91,17 +96,14 @@ def test_acquired_same_paper_pdf_current_provider_and_acceptance(doi, provider, 
             {"url": record["requested_url"], "content_type": "application/pdf"}
         ],
     }
-    # HTML/XML transport failure and cookie seed setup are injected. The actual
-    # PDF request uses its captured HTTP envelope through the provider waterfall.
-    with mock.patch(
-        "paper_fetch.providers._pdf_fallback._build_cookie_seeded_opener",
-        return_value=None,
-    ):
-        envelope = _fetch_through_service(client, fixture, metadata)
+    # The shared streaming transport replays the captured PDF response.
+    envelope = _fetch_through_service(client, fixture, metadata)
     article = envelope.article
     assert article is not None and article.quality.has_fulltext
     assert article.source == f"{provider}_pdf"
-    assert f"fulltext:{provider}_pdf_fallback_ok" in article.quality.source_trail
+    assert trace_facts(
+        trace_event("fulltext", f"{provider}_pdf_fallback", "ok")
+    ) in trace_facts(article.trace)
     text = article.to_ai_markdown(include_refs="all", max_tokens="full_text")
     assert article.sections[0].text in text
     with pymupdf.open(stream=body, filetype="pdf") as document:
@@ -132,9 +134,9 @@ def test_elsevier_actual_first_page_entitlement_response_is_rejected(header_case
     with pytest.raises(ProviderFailure, match="API route is not entitled") as failure:
         client._fetch_official_pdf_payload(doi)
     assert failure.value.code == "no_access"
-    assert failure.value.details["api_entitlement"]["confirmed_article_paywall"][
-        "confirmed"
-    ]
+    assert failure.value.diagnostics.details["api_entitlement"][
+        "confirmed_article_paywall"
+    ]["confirmed"]
 
 
 @pytest.mark.parametrize(
@@ -175,7 +177,7 @@ def test_iop_actual_data_challenge_rejects_as_attachment_index():
 
 
 def test_tandf_actual_figure_challenge_reports_failed_asset(tmp_path):
-    from tests.support.tandf_lst_render import source_html, DOI
+    from tests.support.tandf_lst_render import DOI, source_html
 
     record, body = _record(DOI, "acquisition/figure-1-challenge.html")
     url = record["requested_url"]
@@ -233,8 +235,8 @@ def test_frontiers_actual_api_resolves_same_article_supplementary_link():
     )
     fixture = golden_corpus_fixture_for_doi(doi)
     client = frontiers.FrontiersClient(transport, {})
-    from paper_fetch.providers._article_markdown_jats import parse_jats_xml
     from paper_fetch.models import article_from_markdown
+    from paper_fetch.providers._article_markdown_jats import parse_jats_xml
 
     extraction = parse_jats_xml(
         fixture.raw_path.read_bytes(), source_url=fixture.source_url
@@ -269,9 +271,9 @@ def test_frontiers_actual_api_resolves_same_article_supplementary_link():
 
 @pytest.mark.parametrize("page_kind", ["excerpt", "captured"])
 def test_arxiv_same_version_ancillary_discovery_and_article_link_metadata(page_kind):
+    from paper_fetch.models import article_from_markdown
     from paper_fetch.providers._arxiv_assets import discover_arxiv_ancillary_assets
     from paper_fetch.runtime import RuntimeContext
-    from paper_fetch.models import article_from_markdown
     from tests.support._paper_fetch_support import http_response
 
     doi = "10.48550/arxiv.0811.2625v2"

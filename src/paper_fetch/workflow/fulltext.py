@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import logging
 import time
-from typing import Any
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 from ..artifacts import ArtifactStore
 from ..failure import FailureDiagnostics
-from ..providers.base import restricted_provider_result
-from ..quality.access_boundary import (
-    CONFIRMED_PAYWALL,
-    check_payload_paywall,
-    confirmed_paywall,
-)
+from ..http import RequestFailure
 from ..logging_utils import emit_structured_log
 from ..models import ArticleModel, AssetProfile, metadata_only_article
 from ..provider_catalog import (
@@ -24,18 +19,27 @@ from ..provider_catalog import (
     provider_emits_html_managed_marker,
     provider_managed_abstract_only_names,
 )
-from ..publisher_identity import validate_extracted_identity
-from ..providers.base import ProviderArtifacts, ProviderFailure, ProviderFetchResult
-from ..providers.protocols import AssetProvider, FulltextProvider, RawFulltextProvider
+from ..providers.base import (
+    ProviderFailure,
+    ProviderFetchResult,
+    map_request_failure,
+    restricted_provider_result,
+)
+from ..providers.protocols import FulltextProvider
+from ..publisher_identity import normalize_doi, validate_extracted_identity
+from ..quality.access_boundary import (
+    CONFIRMED_PAYWALL,
+    confirmed_paywall,
+)
 from ..reason_codes import (
     ABSTRACT_ONLY,
+    AUTH_REQUIRED,
     ERROR,
     FULLTEXT,
-    METADATA_ONLY,
     IDENTITY_MISMATCH,
+    METADATA_ONLY,
     NO_ACCESS,
     NOT_CONFIGURED,
-    NOT_SUPPORTED,
     PDF_FALLBACK,
     RATE_LIMITED,
 )
@@ -43,19 +47,18 @@ from ..runtime import RuntimeContext
 from ..tracing import (
     TraceEvent,
     acquisition_fallback_used,
-    fallback_marker,
-    fulltext_marker,
+    extend_trace,
+    fallback_event,
+    fulltext_event,
     merge_trace,
-    project_source_trail_trace,
-    resolve_marker,
-    route_marker,
-    trace_from_markers,
+    resolve_event,
+    route_event,
 )
 from ..utils import (
     extend_unique,
     safe_text,
 )
-from .metadata import fetch_metadata_for_resolved_query
+from .metadata import fetch_metadata_for_resolved_query, metadata_from_resolution
 from .rendering import finalize_article
 from .resolution import resolve_paper
 from .routing import (
@@ -63,7 +66,7 @@ from .routing import (
     provider_allowed,
     resolve_query_with_session_cache,
 )
-from .shared import source_trail_for_failure
+from .shared import events_for_failure
 from .types import FetchStrategy, PaperFetchFailure
 
 logger = logging.getLogger("paper_fetch.service")
@@ -74,26 +77,21 @@ def build_metadata_only_result(
     *,
     resolved,
     warnings: list[str] | None = None,
-    source_trail: list[str] | None = None,
+    events: list[TraceEvent] | None = None,
     trace: list[TraceEvent] | None = None,
 ) -> ArticleModel:
-    from ..publisher_identity import normalize_doi
-
     article = metadata_only_article(
         source="crossref_meta",
         metadata=metadata,
         doi=normalize_doi(safe_text(metadata.get("doi") or resolved.doi)) or None,
         warnings=list(warnings or []),
-        trace=merge_trace(trace_from_markers(list(source_trail or [])), trace),
+        trace=merge_trace(list(events or []), trace),
     )
-    effective_trace = merge_trace(trace_from_markers(list(source_trail or [])), trace)
+    effective_trace = merge_trace(list(events or []), trace)
     article.acquisition = acquisition_for_provider_route(
         "crossref",
         "metadata",
-        fallback_used=acquisition_fallback_used(
-            effective_trace,
-            source_trail=source_trail or (),
-        ),
+        fallback_used=acquisition_fallback_used([*(effective_trace), *(events or ())]),
     )
     return article
 
@@ -104,16 +102,13 @@ def _apply_article_acquisition(
     provider_name: str,
     content: object | None,
     trace: Sequence[TraceEvent],
-    source_trail: Sequence[str],
+    events: Sequence[TraceEvent],
 ) -> None:
     route_name = safe_text(getattr(content, "route_name", "")) or None
     acquisition = acquisition_for_provider_route(
         provider_name,
         route_name,
-        fallback_used=acquisition_fallback_used(
-            trace,
-            source_trail=source_trail,
-        ),
+        fallback_used=acquisition_fallback_used([*(trace), *(events)]),
     )
 
     if (
@@ -124,7 +119,7 @@ def _apply_article_acquisition(
 
 
 def _provider_fetch_result(
-    provider_client: FulltextProvider | RawFulltextProvider,
+    provider_client: FulltextProvider,
     *,
     doi: str,
     metadata: Mapping[str, Any],
@@ -132,94 +127,20 @@ def _provider_fetch_result(
     asset_profile: AssetProfile,
     context: RuntimeContext,
 ) -> ProviderFetchResult:
-    download_dir = artifact_store.asset_download_dir
-    previous_asset_profile = context.asset_profile
-    context.asset_profile = asset_profile
-    try:
-        if isinstance(provider_client, FulltextProvider):
-            return provider_client.fetch_result(
-                doi,
-                metadata,
-                download_dir,
-                asset_profile=asset_profile,
-                artifact_store=artifact_store,
-                context=context,
-            )
-
-        if not isinstance(provider_client, RawFulltextProvider):
-            raise ProviderFailure(
-                NOT_SUPPORTED, "Provider does not implement raw full-text retrieval."
-            )
-
-        raw_payload = provider_client.fetch_raw_fulltext(doi, metadata, context=context)
-        checked_input = check_payload_paywall(
-            raw_payload, {**metadata, "doi": doi}, context=context
-        )
-        article = provider_client.to_article_model(
-            metadata,
-            raw_payload,
-            downloaded_assets=[],
-            asset_failures=[],
-            context=context,
-        )
-        check_payload_paywall(
-            raw_payload,
-            {**metadata, "doi": doi},
-            context=context,
-            checked_input=checked_input,
-        )
-        downloaded_assets: list[Mapping[str, Any]] = []
-        asset_failures: list[Mapping[str, Any]] = []
-        if (
-            download_dir is not None
-            and asset_profile != "none"
-            and isinstance(provider_client, AssetProvider)
-        ):
-            asset_results = provider_client.download_related_assets(
-                doi,
-                metadata,
-                raw_payload,
-                download_dir,
-                asset_profile=asset_profile,
-                context=context,
-            )
-            downloaded_assets = list(asset_results.get("assets") or [])
-            asset_failures = list(asset_results.get("asset_failures") or [])
-            article = provider_client.to_article_model(
-                metadata,
-                raw_payload,
-                downloaded_assets=downloaded_assets,
-                asset_failures=asset_failures,
-                context=context,
-            )
-        content = getattr(raw_payload, "content", None)
-        route = safe_text(getattr(content, "route_kind", "")).lower()
-        extracted_assets = (
-            list(getattr(content, "extracted_assets", []) or [])
-            if route == PDF_FALLBACK
-            else []
-        )
-        return ProviderFetchResult(
-            provider=safe_text(getattr(provider_client, "name", ""))
-            or safe_text(raw_payload.provider)
-            or "provider",
-            article=article,
-            content=content,
-            warnings=list(getattr(raw_payload, "warnings", []) or []),
-            trace=list(getattr(raw_payload, "trace", []) or []),
-            artifacts=ProviderArtifacts(
-                assets=[dict(item) for item in [*extracted_assets, *downloaded_assets]],
-                asset_failures=[dict(item) for item in asset_failures],
-            ),
-        )
-    finally:
-        context.asset_profile = previous_asset_profile
+    return provider_client.fetch_result(
+        doi,
+        metadata,
+        artifact_store.asset_download_dir,
+        asset_profile=asset_profile,
+        artifact_store=artifact_store,
+        context=context,
+    )
 
 
 @dataclass
 class _ProviderAttemptOutputs:
     warnings: list[str] = field(default_factory=list)
-    source_trail: list[str] = field(default_factory=list)
+    events: list[TraceEvent] = field(default_factory=list)
     trace: list[TraceEvent] = field(default_factory=list)
     failures: list[ProviderFailure] = field(default_factory=list)
 
@@ -236,22 +157,22 @@ def _try_official_provider(
     outputs: _ProviderAttemptOutputs,
 ) -> ArticleModel | None:
     warnings = outputs.warnings
-    source_trail = outputs.source_trail
+    events = outputs.events
     workflow_trace = outputs.trace
     if not doi or not provider_name or not is_official_provider(provider_name):
         return None
     if not provider_allowed(provider_name, strategy):
-        extend_unique(source_trail, [fulltext_marker(provider_name, "skipped")])
+        extend_trace(events, [fulltext_event(provider_name, "skipped")])
         return None
 
     provider_client = clients.get(provider_name)
-    if not isinstance(provider_client, (FulltextProvider, RawFulltextProvider)):
+    if not isinstance(provider_client, FulltextProvider):
         return None
     resolved_asset_profile = strategy.effective_asset_profile_for_provider(
         provider_name
     )
 
-    extend_unique(source_trail, [fulltext_marker(provider_name, "attempt")])
+    extend_trace(events, [fulltext_event(provider_name, "attempt")])
     attempt_started_at = time.monotonic()
     emit_structured_log(
         logger,
@@ -272,7 +193,9 @@ def _try_official_provider(
             asset_profile=resolved_asset_profile,
             context=context,
         )
-        if CONFIRMED_PAYWALL in provider_result.article.quality.source_trail:
+        if any(
+            event.code == CONFIRMED_PAYWALL for event in provider_result.article.trace
+        ):
             if not strategy.allow_metadata_only_fallback:
                 raise PaperFetchFailure(
                     NO_ACCESS,
@@ -305,6 +228,21 @@ def _try_official_provider(
                     details={"identity": identity.to_dict()},
                 ),
             )
+        if provider_result.content is not None:
+            observed_article.diagnostics = {
+                **provider_result.content.diagnostics,
+                **{
+                    key: value
+                    for key, value in observed_article.diagnostics.items()
+                    if key
+                    in {
+                        "image_index",
+                        "image_discovery_complete",
+                        "image_source_url",
+                        "image_provider",
+                    }
+                },
+            }
         workflow_trace[:] = merge_trace(workflow_trace, provider_result.trace)
         extend_unique(warnings, provider_result.warnings)
         download_warnings, download_trail = artifact_store.save_provider_payload(
@@ -314,7 +252,7 @@ def _try_official_provider(
             metadata=metadata,
         )
         extend_unique(warnings, download_warnings)
-        extend_unique(source_trail, download_trail)
+        extend_trace(events, download_trail)
         html_download_warnings, html_download_trail = (
             artifact_store.save_provider_html_payload(
                 provider_result.provider or provider_name,
@@ -324,13 +262,13 @@ def _try_official_provider(
             )
         )
         extend_unique(warnings, html_download_warnings)
-        extend_unique(source_trail, html_download_trail)
+        extend_trace(events, html_download_trail)
         artifact_store.apply_provider_artifacts(
             provider_name=provider_name,
             artifacts=provider_result.artifacts,
             asset_profile=resolved_asset_profile,
             warnings=warnings,
-            source_trail=source_trail,
+            events=events,
         )
         article = provider_result.article
         _apply_article_acquisition(
@@ -338,7 +276,7 @@ def _try_official_provider(
             provider_name=provider_result.provider or provider_name,
             content=provider_result.content,
             trace=workflow_trace,
-            source_trail=source_trail,
+            events=events,
         )
         artifact_store.audit_article_assets(
             article,
@@ -350,14 +288,14 @@ def _try_official_provider(
                 and not provider_result.artifacts.text_only
             ),
         )
-        extend_unique(source_trail, article.quality.source_trail)
-        if CONFIRMED_PAYWALL in article.quality.source_trail:
+        extend_trace(events, article.trace)
+        if any(event.code == CONFIRMED_PAYWALL for event in article.trace):
             return finalize_article(
                 article,
                 warnings=warnings,
-                source_trail=source_trail,
-                trace=workflow_trace,
+                trace=merge_trace(events, workflow_trace),
             )
+        elapsed_ms = round((time.monotonic() - attempt_started_at) * 1000, 3)
         if article.quality.content_kind == FULLTEXT:
             emit_structured_log(
                 logger,
@@ -368,15 +306,17 @@ def _try_official_provider(
                 if provider_result.content is not None
                 else None,
                 status="success",
-                elapsed_ms=round((time.monotonic() - attempt_started_at) * 1000, 3),
+                elapsed_ms=elapsed_ms,
                 attempt=1,
             )
-            extend_unique(source_trail, [fulltext_marker(provider_name, "article_ok")])
+            extend_trace(
+                events,
+                [fulltext_event(provider_name, "article_ok", duration_ms=elapsed_ms)],
+            )
             return finalize_article(
                 article,
                 warnings=warnings,
-                source_trail=source_trail,
-                trace=workflow_trace,
+                trace=merge_trace(events, workflow_trace),
             )
         if article.quality.content_kind == ABSTRACT_ONLY:
             emit_structured_log(
@@ -388,10 +328,13 @@ def _try_official_provider(
                 if provider_result.content is not None
                 else None,
                 status=ABSTRACT_ONLY,
-                elapsed_ms=round((time.monotonic() - attempt_started_at) * 1000, 3),
+                elapsed_ms=elapsed_ms,
                 attempt=1,
             )
-            extend_unique(source_trail, [fulltext_marker(provider_name, ABSTRACT_ONLY)])
+            extend_trace(
+                events,
+                [fulltext_event(provider_name, ABSTRACT_ONLY, duration_ms=elapsed_ms)],
+            )
             if provider_name in provider_managed_abstract_only_names():
                 warnings.append(
                     "Official full text only contained abstract-level content; returning abstract-only provider result."
@@ -399,8 +342,7 @@ def _try_official_provider(
                 return finalize_article(
                     article,
                     warnings=warnings,
-                    source_trail=source_trail,
-                    trace=workflow_trace,
+                    trace=merge_trace(events, workflow_trace),
                 )
             warnings.append(
                 "Official full text only contained abstract-level content; continuing to metadata-only fallback."
@@ -426,18 +368,24 @@ def _try_official_provider(
                     if provider_result.content is not None
                     else None,
                     status="pdf_only",
-                    elapsed_ms=round((time.monotonic() - attempt_started_at) * 1000, 3),
+                    elapsed_ms=elapsed_ms,
                     attempt=1,
                 )
-                extend_unique(
-                    source_trail,
-                    [fulltext_marker(provider_name, "ok", route=PDF_FALLBACK)],
+                extend_trace(
+                    events,
+                    [
+                        fulltext_event(
+                            provider_name,
+                            "ok",
+                            route=PDF_FALLBACK,
+                            duration_ms=elapsed_ms,
+                        )
+                    ],
                 )
                 return finalize_article(
                     article,
                     warnings=warnings,
-                    source_trail=source_trail,
-                    trace=workflow_trace,
+                    trace=merge_trace(events, workflow_trace),
                 )
             emit_structured_log(
                 logger,
@@ -448,15 +396,29 @@ def _try_official_provider(
                 if provider_result.content is not None
                 else None,
                 status="not_usable",
-                elapsed_ms=round((time.monotonic() - attempt_started_at) * 1000, 3),
+                elapsed_ms=elapsed_ms,
                 attempt=1,
             )
-            extend_unique(source_trail, [fulltext_marker(provider_name, "not_usable")])
+            extend_trace(
+                events,
+                [fulltext_event(provider_name, "not_usable", duration_ms=elapsed_ms)],
+            )
         extend_unique(warnings, article.quality.warnings)
-    except ProviderFailure as exc:
+    except (ProviderFailure, RequestFailure) as error:
+        exc = (
+            map_request_failure(error, provider=provider_name, stage="fulltext")
+            if isinstance(error, RequestFailure)
+            else error
+        )
+        if exc.diagnostics.error_category and not exc.diagnostics.stage:
+            exc = exc.with_updates(
+                provider=exc.diagnostics.provider or provider_name, stage="fulltext"
+            )
+        if provider_name == "ams" and exc.code == AUTH_REQUIRED:
+            raise PaperFetchFailure.from_provider_failure(exc) from error
         if confirmed_paywall(exc):
             if not strategy.allow_metadata_only_fallback:
-                raise PaperFetchFailure.from_provider_failure(exc) from exc
+                raise PaperFetchFailure.from_provider_failure(exc) from error
             result = restricted_provider_result(
                 provider_name, {**metadata, "doi": doi}, exc
             )
@@ -466,13 +428,15 @@ def _try_official_provider(
             return finalize_article(
                 result.article,
                 warnings=[*warnings, *result.warnings],
-                source_trail=[*source_trail, *result.article.quality.source_trail],
-                trace=[*workflow_trace, *result.trace],
+                trace=merge_trace(
+                    [*events, *result.article.trace],
+                    [*workflow_trace, *result.trace],
+                ),
             )
         outputs.failures.append(exc)
         workflow_trace[:] = merge_trace(workflow_trace, exc.trace)
         extend_unique(warnings, exc.warnings)
-        extend_unique(source_trail, exc.source_trail)
+        extend_trace(events, exc.trace)
         emit_structured_log(
             logger,
             logging.DEBUG,
@@ -484,9 +448,7 @@ def _try_official_provider(
             attempt=1,
         )
         warnings.append(exc.message)
-        extend_unique(
-            source_trail, [source_trail_for_failure("fulltext", provider_name, exc)]
-        )
+        extend_trace(events, [events_for_failure("fulltext", provider_name, exc)])
     return None
 
 
@@ -554,7 +516,7 @@ def _fallback_to_metadata_only(
     resolved,
     strategy: FetchStrategy,
     warnings: list[str],
-    source_trail: list[str],
+    events: list[TraceEvent],
     trace: list[TraceEvent] | None = None,
     provider_failure: ProviderFailure | None = None,
 ) -> ArticleModel:
@@ -571,12 +533,12 @@ def _fallback_to_metadata_only(
     warnings.append(
         "Full text was not available; returning metadata and abstract only."
     )
-    extend_unique(source_trail, [fallback_marker(METADATA_ONLY)])
+    extend_trace(events, [fallback_event(METADATA_ONLY)])
     return build_metadata_only_result(
         metadata,
         resolved=resolved,
         warnings=warnings,
-        source_trail=source_trail,
+        events=events,
         trace=trace,
     )
 
@@ -602,14 +564,34 @@ def fetch_article(
         resolver=resolver,
         context=runtime,
     )
-    source_trail: list[str] = [resolve_marker(resolved.query_kind)]
+    events: list[TraceEvent] = [
+        resolve_event(
+            resolved.query_kind, duration_ms=getattr(resolved, "duration_ms", None)
+        )
+    ]
     if resolved.doi:
-        source_trail.append(resolve_marker("doi_selected"))
+        events.append(resolve_event("doi_selected"))
     if resolved.candidates and not resolved.doi:
         raise PaperFetchFailure(
             "ambiguous",
             "Query resolution is ambiguous; choose one of the DOI candidates.",
             candidates=resolved.candidates,
+        )
+    if (access_failure := getattr(resolved, "access_failure", None)) is not None:
+        if not strategy.allow_metadata_only_fallback:
+            raise PaperFetchFailure.from_provider_failure(
+                access_failure
+            ) from access_failure
+        provider = access_failure.diagnostics.provider or resolved.provider_hint
+        assert provider is not None
+        metadata = metadata_from_resolution(resolved)
+        result = restricted_provider_result(provider, metadata, access_failure)
+        runtime.artifact_store.save_provider_html_payload(
+            provider, content=result.content, doi=resolved.doi, metadata=metadata
+        )
+        runtime.fetch_trace = merge_trace(events, result.article.trace)
+        return finalize_article(
+            result.article, warnings=result.warnings, trace=runtime.fetch_trace
         )
 
     runtime.raise_if_cancelled()
@@ -620,8 +602,7 @@ def fetch_article(
         strategy=strategy,
         context=runtime,
     )
-    extend_unique(source_trail, metadata_trail)
-    from ..publisher_identity import normalize_doi
+    extend_trace(events, metadata_trail)
 
     doi = normalize_doi(safe_text(metadata.get("doi") or resolved.doi)) or None
     warnings: list[str] = []
@@ -640,19 +621,17 @@ def fetch_article(
         start=1,
     ):
         provider_name = candidate_provider
-        source_trail.append(
-            route_marker(
-                f"provider_candidate_{candidate_provider}_{signal}_rank_{rank}"
-            )
+        events.append(
+            route_event(f"provider_candidate_{candidate_provider}_{signal}_rank_{rank}")
         )
-        source_trail.append(
-            route_marker(
+        events.append(
+            route_event(
                 f"provider_candidate_{candidate_provider}_identity_{identity_strength}"
             )
         )
         attempt_outputs = _ProviderAttemptOutputs(
             warnings=warnings,
-            source_trail=source_trail,
+            events=events,
             trace=trace,
         )
         article = _try_official_provider(
@@ -667,32 +646,29 @@ def fetch_article(
         )
         provider_failures.extend(attempt_outputs.failures)
         if article is not None:
-            source_trail.append(
-                route_marker(f"provider_candidate_{candidate_provider}_accepted")
+            events.append(
+                route_event(f"provider_candidate_{candidate_provider}_accepted")
             )
             article = finalize_article(
                 article,
                 warnings=warnings,
-                source_trail=source_trail,
-                trace=trace,
+                trace=merge_trace(events, trace),
             )
-            runtime.fetch_trace = project_source_trail_trace(source_trail, trace)
+            runtime.fetch_trace = merge_trace(events, trace)
             break
-        source_trail.append(
-            route_marker(f"provider_candidate_{candidate_provider}_rejected")
-        )
+        events.append(route_event(f"provider_candidate_{candidate_provider}_rejected"))
         if identity_strength == "strong" and any(
             failure.code == NO_ACCESS for failure in attempt_outputs.failures
         ):
-            source_trail.append(
-                route_marker(
+            events.append(
+                route_event(
                     f"provider_candidate_{candidate_provider}_access_boundary_stop"
                 )
             )
             break
         if any(failure.code == NO_ACCESS for failure in attempt_outputs.failures):
-            source_trail.append(
-                route_marker(
+            events.append(
+                route_event(
                     f"provider_candidate_{candidate_provider}_access_boundary_weak_continue"
                 )
             )
@@ -701,9 +677,9 @@ def fetch_article(
         return article
 
     if provider_emits_html_managed_marker(provider_name):
-        extend_unique(
-            source_trail,
-            [fallback_marker(f"{provider_name}_html_managed_by_provider")],
+        extend_trace(
+            events,
+            [fallback_event(f"{provider_name}_html_managed_by_provider")],
         )
 
     fallback_article = _fallback_to_metadata_only(
@@ -711,9 +687,9 @@ def fetch_article(
         resolved=resolved,
         strategy=strategy,
         warnings=warnings,
-        source_trail=source_trail,
+        events=events,
         trace=trace,
         provider_failure=_primary_provider_failure(provider_failures),
     )
-    runtime.fetch_trace = project_source_trail_trace(source_trail, trace)
+    runtime.fetch_trace = merge_trace(events, trace)
     return fallback_article

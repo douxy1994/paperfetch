@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
 import html as html_lib
 import json
 import re
 import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Mapping
 
 from ..http import DEFAULT_FULLTEXT_TIMEOUT_SECONDS
 from ..metadata.types import MetadataMergeRule, merge_metadata_layers
 from ..models import SourceKind, article_from_markdown, metadata_only_article
+from ..publication_dates import publication_date
 from ..publisher_identity import normalize_doi
 from ..reason_codes import PDF_FALLBACK
-from ..tracing import fulltext_marker, trace_from_markers
+from ..tracing import fulltext_event
 from ..utils import dedupe_authors, normalize_text, strip_html_tags
 from ._html_authors import AuthorExtractionPipeline, AuthorStep
 from ._ieee_url import (
@@ -188,7 +188,6 @@ _IEEE_METADATA_SCALAR_KEYS = (
     "title",
     "abstract",
     "journal_title",
-    "published",
     "landing_page_url",
     "article_number",
     "articleNumber",
@@ -205,7 +204,6 @@ _IEEE_METADATA_TEXT_KEYS = (
     "title",
     "abstract",
     "journal_title",
-    "published",
     "landing_page_url",
     "article_number",
     "articleNumber",
@@ -403,9 +401,17 @@ def _merge_ieee_metadata(
         "title": title or None,
         "abstract": abstract or None,
         "journal_title": _first_metadata_text(landing_metadata, "publicationTitle"),
-        "published": _first_metadata_text(
-            landing_metadata, "publicationDate", "onlineDate", "publicationYear"
-        ),
+        "publication_dates": [
+            date
+            for key, kind in (
+                ("publicationDate", "unspecified"),
+                ("onlineDate", "online"),
+                ("publicationYear", "unspecified"),
+            )
+            for date in publication_date(
+                kind, _first_metadata_text(landing_metadata, key), "ieee:" + key
+            )
+        ],
         "keywords": _keywords_from_ieee_metadata(landing_metadata),
         "landing_page_url": response_url,
         "article_number": article_number or None,
@@ -528,7 +534,9 @@ def build_ieee_article_model(
 
     content = raw_payload.content
     merged_metadata = (
-        content.merged_metadata if content is not None else raw_payload.merged_metadata
+        content.merged_metadata
+        if content is not None
+        else raw_payload.content.merged_metadata
     )
     article_metadata = (
         merged_metadata if isinstance(merged_metadata, Mapping) else metadata
@@ -539,10 +547,7 @@ def build_ieee_article_model(
     if route != PDF_FALLBACK:
         markdown_text = markdown_text.strip()
     source: SourceKind = "ieee_pdf" if route == PDF_FALLBACK else "ieee_html"
-    trace = list(
-        raw_payload.trace
-        or trace_from_markers([fulltext_marker("ieee", "ok", route="html")])
-    )
+    trace = list(raw_payload.trace or [fulltext_event("ieee", "ok", route="html")])
     warnings = list(raw_payload.warnings)
     if asset_failures:
         if downloaded_assets:

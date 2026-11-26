@@ -7,6 +7,10 @@ on:
         description: Immutable source commit to verify
         required: true
         type: string
+      verify_macos:
+        description: Run the native macOS gate
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -64,6 +68,12 @@ jobs:
         with:
           python-version: "3.11"
           full: "true"
+      - name: Stage independent Node 26 for runtime contracts
+        run: |
+          python scripts/build_node_runtime.py --staging "$RUNNER_TEMP/node-runtime" --target linux_node_x86_64 --cache-dir "$RUNNER_TEMP/node-archives"
+          echo "$RUNNER_TEMP/node-runtime/runtime/node/bin" >> "$GITHUB_PATH"
+          echo "MATHML_TO_LATEX_NODE_BIN=$RUNNER_TEMP/node-runtime/runtime/node/bin/node" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_NODEJS_PATH=$RUNNER_TEMP/node-runtime/runtime/node/bin/node" >> "$GITHUB_ENV"
       - name: Set up pinned Haskell toolchain
         id: formula-haskell
         uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
@@ -109,7 +119,7 @@ jobs:
           PYTHONPATH=src uv run python -m pytest -q \
             tests/unit/test_acquisition_provenance.py \
             tests/unit/test_config.py \
-            tests/unit/test_mcp_fetch_acceptance.py \
+            tests/unit/test_cli_delivery.py \
             tests/unit/test_models_render.py \
             tests/unit/test_provider_catalog.py \
             tests/unit/test_table_grid.py
@@ -130,12 +140,12 @@ jobs:
               "$smoke_python" -m pip install "$wheel"
             fi
             "$smoke_python" -c "import paper_fetch; print(paper_fetch.__version__)"
-            "$smoke_python" -c "from importlib.metadata import version; from paper_fetch.mcp.server import build_server; assert version('mcp').split('.', 1)[0] == '2'; assert build_server().name == 'paper-fetch'"
+            "$smoke_python" -c "import importlib.util; import paper_fetch.cli; assert importlib.util.find_spec('mcp') is None"
             "$smoke_python" -m paper_fetch.cli --version
             if [ "$install_kind" = "full" ]; then
-              "$smoke_python" -c "import camoufox, fitz, invisible_playwright, lxml, playwright, pymupdf4llm, trafilatura"
+              "$smoke_python" -c "import fitz, lxml, playwright, pymupdf4llm, trafilatura; from paper_fetch.providers.browser_runtime.byparr_engine import verify_package_installation; verify_package_installation()"
             else
-              "$smoke_python" -c "import importlib.util; assert all(importlib.util.find_spec(name) is None for name in ('camoufox', 'fitz', 'invisible_playwright', 'lxml', 'playwright', 'pymupdf4llm', 'trafilatura'))"
+              "$smoke_python" -c "import importlib.util; assert all(importlib.util.find_spec(name) is None for name in ('camoufox', 'fitz', 'invisible_playwright', 'invisible_core', 'lxml', 'playwright', 'pymupdf4llm', 'trafilatura'))"
             fi
           done
 
@@ -145,6 +155,7 @@ jobs:
       ref: ${{ inputs.ref }}
 
   macos-native:
+    if: inputs.verify_macos
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -155,8 +166,19 @@ jobs:
         with:
           python-version: "3.14"
           full: "true"
+      - name: Stage independent Node 26 for runtime contracts
+        run: |
+          python scripts/build_node_runtime.py --staging "$RUNNER_TEMP/node-runtime" --target macos_node_arm64 --cache-dir "$RUNNER_TEMP/node-archives"
+          test "$(lipo -archs "$RUNNER_TEMP/node-runtime/runtime/node/bin/node")" = "arm64"
+          codesign --force --sign - --timestamp=none "$RUNNER_TEMP/node-runtime/runtime/node/bin/node"
+          codesign --verify --strict "$RUNNER_TEMP/node-runtime/runtime/node/bin/node"
+          echo "$RUNNER_TEMP/node-runtime/runtime/node/bin" >> "$GITHUB_PATH"
+          echo "MATHML_TO_LATEX_NODE_BIN=$RUNNER_TEMP/node-runtime/runtime/node/bin/node" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_NODEJS_PATH=$RUNNER_TEMP/node-runtime/runtime/node/bin/node" >> "$GITHUB_ENV"
       - name: Validate macOS adaptation contract
         run: uv run python scripts/validate_macos_adaptation.py
+      - name: Verify independent Node archive and driver contracts on native macOS
+        run: PYTHONPATH=src uv run python -m pytest tests/integration/test_node_runtime.py -q
       - name: Require native Apple Silicon runner
         run: test "$(uname -m)" = "arm64"
       - name: Prepare latest compatible Camoufox runtime (including prereleases) and fingerprint model
@@ -182,9 +204,15 @@ jobs:
       - name: Verify official Camoufox macOS bundle contexts
         env:
           PAPER_FETCH_RUN_NATIVE_CAMOUFOX_TEST: "1"
+          PAPER_FETCH_BROWSER_COMPONENT_CACHE: ${{ runner.temp }}/byparr-tests
         run: >-
           PYTHONPATH=src uv run python -m pytest
           tests/integration/test_camoufox_native_macos.py -q -n 0
+      - name: Verify Camoufox package preparation on native macOS
+        run: >-
+          PYTHONPATH=src uv run python -m pytest
+          tests/integration/test_camoufox_backend.py
+          tests/integration/test_camoufox_preparation.py -q
       - name: Verify provider page preparation on native macOS
         run: |
           PYTHONPATH=src uv run python -m pytest -q \
@@ -194,7 +222,7 @@ jobs:
       - name: Verify native macOS filesystem alias semantics
         run: |
           PYTHONPATH=src uv run python -m pytest \
-            tests/unit/test_cache_index_semantics.py::CacheIndexSemanticsTests::test_cache_scope_accepts_equivalent_filesystem_alias_for_root \
+            tests/unit/test_cache_index_semantics.py::ScopedFilesystemTests::test_scoped_file_accepts_equivalent_filesystem_alias_for_root \
             -q
       - name: Set up pinned Haskell toolchain
         id: formula-haskell

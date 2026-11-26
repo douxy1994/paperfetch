@@ -2,7 +2,7 @@
 
 import pytest
 
-from paper_fetch.models import FetchEnvelope
+from paper_fetch.models import FetchEnvelope, Quality
 from paper_fetch.providers._arxiv_assets import (
     _match_source_figures_to_html_placeholders,
     inline_arxiv_source_assets_in_markdown,
@@ -98,9 +98,9 @@ def test_remote_body_reference_cannot_pass_strict_local_acceptance(discovered):
         FetchEnvelope(
             doi="10.48550/arxiv.1234.56789v1",
             source="arxiv_html",
-            has_fulltext=True,
             article=article,
             markdown=markdown,
+            quality=Quality(has_fulltext=True),
         ),
         asset_profile="body",
         require_local_body_assets=True,
@@ -147,9 +147,9 @@ def test_localization_keeps_occurrence_label_through_file_rendering(
     tmp_path, alt, expected
 ):
     from paper_fetch.models import RenderOptions, article_from_markdown
-    from paper_fetch.workflow.rendering import rewrite_markdown_asset_links
     from paper_fetch.models.markdown import iter_markdown_images
     from paper_fetch.models.render import rewrite_markdown_asset_links as bind_images
+    from paper_fetch.workflow.rendering import rewrite_markdown_asset_links
 
     path = tmp_path / "shared.png"
     path.write_bytes(b"local asset boundary")
@@ -170,7 +170,10 @@ def test_localization_keeps_occurrence_label_through_file_rendering(
     rendered = rewrite_markdown_asset_links(
         markdown,
         FetchEnvelope(
-            doi=None, source=article.source, article=article, has_fulltext=True
+            doi=None,
+            source=article.source,
+            article=article,
+            quality=Quality(has_fulltext=True),
         ),
         target_path=tmp_path / "article.md",
         render=RenderOptions(),

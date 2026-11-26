@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import calendar
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from collections.abc import Mapping
-import re
-import xml.etree.ElementTree as ET
 
+from ..formula.validation import capture_formula_diagnostics, formula_document
 from ..models import SemanticLosses
-from ..formula.validation import formula_document, capture_formula_diagnostics
+from ..publication_dates import PublicationDate, citation_date, publication_date
 from ..publisher_identity import extract_doi, normalize_doi
 from ..reason_codes import (
     STRUCTURED_ARTICLE_NOT_FULLTEXT,
@@ -19,6 +22,7 @@ from ..reason_codes import (
 from ..utils import dedupe_authors, normalize_text
 from ..xml_security import XmlParseFailure, parse_xml
 from ._article_markdown_common import (
+    _normalize_xml_character_data,
     child_text,
     collect_conversion_notes,
     first_child,
@@ -26,9 +30,8 @@ from ._article_markdown_common import (
     iter_children,
     iter_descendants,
     join_xml_inline_parts,
-    _normalize_xml_character_data,
-    normalize_lines,
     normalize_inline_markup_text,
+    normalize_lines,
     render_figure_block,
     render_inline_text,
     render_table_block,
@@ -198,24 +201,38 @@ def _article_id(article_meta: ET.Element | None, pub_id_type: str) -> str:
     return ""
 
 
-def _publication_date(article_meta: ET.Element | None) -> str:
-    pub_dates = iter_children(article_meta, "pub-date")
-    if not pub_dates:
-        return ""
-    preferred = pub_dates[0]
-    for candidate in pub_dates:
-        pub_type = normalize_text(
-            str(candidate.get("pub-type") or candidate.get("date-type") or "")
-        ).lower()
-        if pub_type in {"epub", "ppub", "collection"}:
-            preferred = candidate
-            break
-    parts = [
-        normalize_text(child_text(preferred, "day")),
-        normalize_text(child_text(preferred, "month")),
-        normalize_text(child_text(preferred, "year")),
-    ]
-    return normalize_text(" ".join(part for part in parts if part))
+def _publication_dates(article_meta: ET.Element | None) -> list[PublicationDate]:
+    dates = []
+    for node in iter_children(article_meta, "pub-date"):
+        raw_kind = str(
+            node.get("pub-type")
+            or node.get("date-type")
+            or node.get("publication-format")
+            or "unspecified"
+        )
+        kind = {"epub": "online", "ppub": "print", "electronic": "online"}.get(
+            raw_kind, raw_kind
+        )
+        parts = [
+            normalize_text(child_text(node, key)) for key in ("year", "month", "day")
+        ]
+        year, month, day = parts
+        months = {
+            name.casefold(): index
+            for names in (calendar.month_name, calendar.month_abbr)
+            for index, name in enumerate(names)
+            if name
+        }
+        month_number = months.get(month.casefold().rstrip(".")) or (
+            int(month) if month.isdecimal() else None
+        )
+        if year and month_number and 1 <= month_number <= 12:
+            parts[1] = f"{month_number:02d}"
+            if day.isdecimal():
+                parts[2] = day.zfill(2)
+        value = "-".join(part for part in parts if part)
+        dates.extend(publication_date(kind, value, "jats:pub-date:" + raw_kind))
+    return dates
 
 
 def _license_urls(article_meta: ET.Element | None) -> list[str]:
@@ -255,9 +272,22 @@ def extract_jats_metadata(
             "journal_title": journal_title
             or normalize_text(str(base.get("journal_title") or ""))
             or None,
-            "published": _publication_date(article_meta)
-            or normalize_text(str(base.get("published") or ""))
-            or None,
+            "publication_dates": [
+                *_publication_dates(article_meta),
+                *(base.get("publication_dates") or []),
+            ],
+            "relations": [
+                *(base.get("relations") or []),
+                *[
+                    {
+                        "kind": node.get("related-article-type") or "unspecified",
+                        "doi": _href(node),
+                        "source": "jats:related-article",
+                    }
+                    for node in iter_descendants(article_meta, "related-article")
+                    if node.get("ext-link-type") == "doi" and _href(node)
+                ],
+            ],
             "authors": extract_jats_authors(root) or list(base.get("authors") or []),
             "abstract": abstract_text
             or normalize_text(str(base.get("abstract") or ""))
@@ -295,8 +325,6 @@ def _render_inline_child_without_tail(
     source_url: str = "",
     formula_renders: list[FormulaRenderResult] | None = None,
 ) -> str:
-    from copy import deepcopy
-
     wrapper = ET.Element("p")
     clone = deepcopy(child)
     clone.tail = None
@@ -369,6 +397,29 @@ def _append_embedded_block(
     return False
 
 
+def _pure_code_paragraph(paragraph: ET.Element) -> str | None:
+    children = list(paragraph)
+    if xml_local_name(paragraph.tag) != "p" or not children:
+        return None
+    if (paragraph.text or "").strip() or not all(
+        xml_local_name(child.tag) in {"monospace", "break"}
+        and not (child.tail or "").strip()
+        for child in children
+    ):
+        return None
+    return "".join(
+        "\n" if xml_local_name(child.tag) == "break" else "".join(child.itertext())
+        for child in children
+    )
+
+
+def _code_block(code: str) -> list[str]:
+    fence = "`" * max(
+        3, max((len(m[0]) + 1 for m in re.finditer(r"`+", code)), default=0)
+    )
+    return [fence, code, fence, ""]
+
+
 def _render_paragraph_block(
     paragraph: ET.Element,
     *,
@@ -377,24 +428,9 @@ def _render_paragraph_block(
     table_entries: list[dict[str, Any]],
     formula_renders: list[FormulaRenderResult],
 ) -> list[str]:
-    children = list(paragraph)
-    if (
-        children
-        and not (paragraph.text or "").strip()
-        and all(
-            xml_local_name(child.tag) in {"monospace", "break"}
-            and not (child.tail or "").strip()
-            for child in children
-        )
-    ):
-        code = "".join(
-            "\n" if xml_local_name(child.tag) == "break" else "".join(child.itertext())
-            for child in children
-        )
-        fence = "`" * max(
-            3, max((len(m[0]) + 1 for m in re.finditer(r"`+", code)), default=0)
-        )
-        return [fence, code, fence, ""]
+    code = _pure_code_paragraph(paragraph)
+    if code is not None:
+        return _code_block(code)
     embedded_blocks = {
         id(child)
         for child in iter_children(paragraph)
@@ -449,7 +485,15 @@ def _render_blocks(
         return []
 
     lines: list[str] = []
+    code_parts: list[str] = []
     for child in iter_children(parent):
+        code = _pure_code_paragraph(child)
+        if code is not None:
+            code_parts.append(code)
+            continue
+        if code_parts:
+            lines.extend(_code_block("\n".join(code_parts)))
+            code_parts.clear()
         local_name = xml_local_name(child.tag)
         if local_name in {"title", "label"}:
             continue
@@ -547,6 +591,8 @@ def _render_blocks(
                 formula_renders=formula_renders,
             )
         )
+    if code_parts:
+        lines.extend(_code_block("\n".join(code_parts)))
     return lines
 
 
@@ -573,6 +619,8 @@ def _formula_asset_entry(result: FormulaRenderResult) -> dict[str, Any] | None:
 
 
 def _note_heading(node: ET.Element) -> str:
+    if xml_local_name(node.tag) == "ack":
+        return "Acknowledgments"
     notes_type = normalize_text(str(node.get("notes-type") or "")).lower()
     known = {
         "dataavailability": "Data availability",
@@ -594,9 +642,41 @@ def _back_matter_lines(
     formula_renders: list[FormulaRenderResult],
 ) -> list[str]:
     back = first_child(root, "back")
-    if back is None:
-        return []
     lines: list[str] = []
+    meta = _article_meta(root)
+    declarations: dict[str, list[str]] = {}
+
+    def add(heading: str, text: str) -> None:
+        if text and text not in declarations.setdefault(heading, []):
+            declarations[heading].append(text)
+
+    for note in iter_children(first_child(meta, "author-notes"), "fn"):
+        heading = {
+            "con": "Author contributions",
+            "conflict": "Competing interests",
+        }.get(note.get("fn-type", ""))
+        if heading:
+            add(heading, "\n\n".join(_render_paragraph_texts(note)))
+    for contrib in iter_descendants(meta, "contrib"):
+        if contrib.get("contrib-type") == "author":
+            roles = [
+                render_inline_text(role) for role in iter_children(contrib, "role")
+            ]
+            name = _extract_contrib_name(contrib)
+            if name and roles:
+                add("Author contributions", name + ": " + ", ".join(roles))
+    for funding in iter_descendants(meta, "funding-statement"):
+        add("Funding", render_inline_text(funding))
+    for item in iter_descendants(meta, "custom-meta"):
+        if (
+            item.get("id") == "data-availability"
+            or child_text(item, "meta-name").casefold() == "data availability"
+        ):
+            add(
+                "Data availability", render_inline_text(first_child(item, "meta-value"))
+            )
+    for heading, paragraphs in declarations.items():
+        lines.extend([f"## {heading}", "", "\n\n".join(paragraphs), ""])
     for child in iter_children(back):
         local_name = xml_local_name(child.tag)
         if local_name in {"notes", "ack", "sec"}:
@@ -715,16 +795,25 @@ def parse_jats_xml(
     )
     article_meta = _article_meta(root)
     abstract_node = first_child(article_meta, "abstract")
-    abstract_text = normalize_text("\n\n".join(_render_paragraph_texts(abstract_node)))
+    assets: list[dict[str, Any]] = []
+    table_entries: list[dict[str, Any]] = []
+    formula_renders: list[FormulaRenderResult] = []
+    abstract_text = normalize_lines(
+        _render_blocks(
+            abstract_node,
+            heading_level=3,
+            source_url=source_url,
+            assets=assets,
+            table_entries=table_entries,
+            formula_renders=formula_renders,
+        )
+    ).strip() or normalize_text("\n\n".join(_render_paragraph_texts(abstract_node)))
     abstract_sections = (
         [{"heading": "Abstract", "text": abstract_text, "kind": "abstract", "order": 0}]
         if abstract_text
         else []
     )
 
-    assets: list[dict[str, Any]] = []
-    table_entries: list[dict[str, Any]] = []
-    formula_renders: list[FormulaRenderResult] = []
     body = first_child(root, "body")
     body_sections = iter_descendants(body, "sec")
     body_paragraphs = iter_descendants(body, "p")
@@ -845,7 +934,7 @@ def build_jats_markdown_document(
     )
     if journal:
         lines.append(f"- Journal: {journal}")
-    published = normalize_text(str(extraction.metadata.get("published") or ""))
+    published = citation_date(extraction.metadata.get("publication_dates"))
     if published:
         lines.append(f"- Published: {published}")
     if xml_path is not None:

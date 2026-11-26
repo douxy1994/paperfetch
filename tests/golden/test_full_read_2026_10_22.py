@@ -5,9 +5,9 @@ import json
 import re
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
+import pytest
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
-import pytest
 
 from tests.golden_corpus import golden_corpus_fixture_for_doi
 from tests.paths import REPO_ROOT
@@ -93,6 +93,10 @@ def assert_source_links(source, rendered, fixture):
                 "data-target",
             ]
         ]
+        if fixture.provider == "science" and a.get("data-xml-rid"):
+            # Science's citation target names the actual bibliography entry;
+            # the collateral href can instead point at a duplicated widget.
+            candidates.insert(0, str(a["data-xml-rid"]))
         if href.startswith("#"):
             candidates.append(unquote(href[1:]))
         target = next(
@@ -292,7 +296,10 @@ def test_source_driven_fix(case):
         for n in encoded:
             data = bytes.fromhex(n["data-cfemail"])
             email = bytes(v ^ data[0] for v in data[1:]).decode()
-            assert email in rendered.get_text(), email
+            if n.find_parent(class_=re.compile(r"copyright|license")):
+                assert email not in rendered.get_text(), email
+            else:
+                assert email in rendered.get_text(), email
     elif kind in {"source_data_links", "url_encoding"}:
         originals = [
             a

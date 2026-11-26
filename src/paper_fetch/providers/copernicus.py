@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall
-
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any
-from collections.abc import Mapping
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from bs4 import BeautifulSoup, Tag
 
 from ..config import build_publisher_user_agent, resolve_asset_download_concurrency
 from ..extraction.html._metadata import merge_html_metadata
@@ -30,8 +30,8 @@ from ..extraction.html.landing import (
 )
 from ..http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-    HttpTransport,
     PDF_MIME_TYPE,
+    HttpTransport,
     RequestFailure,
 )
 from ..http.headers import header_value
@@ -42,17 +42,16 @@ from ..models import (
     metadata_only_article,
 )
 from ..provider_catalog import (
-    BodyTextThresholds,
-    ProviderRouteSpec,
-    ProviderSpec,
     provider_domains,
     provider_landing_path_templates,
     provider_pdf_path_templates,
     provider_xml_path_templates,
 )
 from ..publisher_identity import normalize_doi
+from ..quality.access_boundary import propagate_paywall
+from ..reason_codes import ERROR, NO_RESULT, NOT_SUPPORTED, OK, PDF_FALLBACK
 from ..runtime import RuntimeContext
-from ..tracing import download_marker, fulltext_marker, trace_from_markers
+from ..tracing import TraceEvent, download_event, fulltext_event
 from ..utils import (
     choose_public_landing_page_url,
     empty_asset_results,
@@ -68,12 +67,14 @@ from ._article_markdown_common import (
     xml_local_name,
 )
 from ._article_markdown_copernicus import CopernicusExtraction, parse_copernicus_xml
+from ._definitions import PROVIDER_DEFINITIONS
 from ._payloads import build_provider_payload
 from ._pdf_common import (
     default_pdf_headers,
     pdf_asset_output_dir,
     pdf_asset_profile_from_context,
     pdf_fetch_result_assets,
+    pdf_fetch_result_timings,
     pdf_fetch_result_warnings,
 )
 from ._pdf_fallback import PdfFallbackStrategy, PdfFetchFailure, fetch_pdf_over_http
@@ -84,7 +85,6 @@ from ._waterfall import (
     ProviderWaterfallStep,
     run_provider_waterfall,
 )
-from ..reason_codes import ERROR, NO_RESULT, NOT_SUPPORTED, OK, PDF_FALLBACK
 from .base import (
     ProviderArtifacts,
     ProviderClient,
@@ -98,7 +98,7 @@ from .base import (
     summarize_capability_status,
 )
 
-from bs4 import BeautifulSoup, Tag
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["copernicus"]
 
 MIN_BODY_CHARS = 500
 COPERNICUS_XML_DOI_PATTERN = re.compile(
@@ -118,7 +118,7 @@ class CopernicusLandingAttempt:
     xml_candidates: list[str]
     pdf_candidates: list[str]
     warnings: list[str] | None = None
-    source_trail: list[str] | None = None
+    events: list[TraceEvent] | None = None
 
 
 def _candidate_urls(doi: str, *, templates: tuple[str, ...]) -> list[str]:
@@ -304,9 +304,9 @@ class CopernicusClient(ProviderClient):
                 templates=provider_pdf_path_templates("copernicus"),
             ),
             warnings=[warning, *landing_failure.warnings],
-            source_trail=[
-                fulltext_marker(self.name, "fail", route="landing"),
-                *landing_failure.source_trail,
+            events=[
+                fulltext_event(self.name, "fail", route="landing"),
+                *landing_failure.trace,
             ],
         )
 
@@ -376,7 +376,7 @@ class CopernicusClient(ProviderClient):
             xml_candidates=xml_candidates,
             pdf_candidates=pdf_candidates,
             warnings=[],
-            source_trail=[],
+            events=[],
         )
 
     def _fetch_xml_response(self, url: str, *, referer: str) -> tuple[bytes, str, str]:
@@ -455,7 +455,7 @@ class CopernicusClient(ProviderClient):
                 NO_RESULT,
                 "Copernicus landing page did not expose an XML candidate.",
                 warnings=list(attempt.warnings or []),
-                source_trail=list(attempt.source_trail or []),
+                trace=list(attempt.events or []),
             )
         failures: list[tuple[str, ProviderFailure]] = []
         for candidate in attempt.xml_candidates:
@@ -517,9 +517,9 @@ class CopernicusClient(ProviderClient):
                 combined.code,
                 "Copernicus XML route was not usable. " + combined.message,
                 warnings=[*list(attempt.warnings or []), *combined.warnings],
-                source_trail=[
-                    *list(attempt.source_trail or []),
-                    *combined.source_trail,
+                trace=[
+                    *list(attempt.events or []),
+                    *combined.trace,
                 ],
             )
         raise ProviderFailure(NO_RESULT, "Copernicus XML route did not run.")
@@ -571,7 +571,12 @@ class CopernicusClient(ProviderClient):
             body=pdf_result.pdf_bytes,
             markdown_text=pdf_result.markdown_text,
             merged_metadata=attempt.merged_metadata,
-            diagnostics={PDF_FALLBACK: {"candidates": list(attempt.pdf_candidates)}},
+            diagnostics={
+                PDF_FALLBACK: {
+                    "candidates": list(attempt.pdf_candidates),
+                    **pdf_fetch_result_timings(pdf_result),
+                }
+            },
             reason="Downloaded full text from Copernicus PDF fallback after XML was not usable.",
             suggested_filename=pdf_result.suggested_filename,
             extracted_assets=pdf_fetch_result_assets(pdf_result),
@@ -604,16 +609,16 @@ class CopernicusClient(ProviderClient):
 
         def run_xml(_state: ProviderWaterfallState) -> RawFulltextPayload:
             attempt = landing_attempt()
-            for marker in attempt.source_trail or []:
-                if marker not in _state.initial_source_trail:
-                    _state.initial_source_trail.append(marker)
+            for marker in attempt.events or []:
+                if marker not in _state.initial_events:
+                    _state.initial_events.append(marker)
             return self._fetch_xml_payload(attempt)
 
         def run_pdf(state: ProviderWaterfallState) -> RawFulltextPayload:
             attempt = landing_attempt()
-            for marker in attempt.source_trail or []:
-                if marker not in state.initial_source_trail:
-                    state.initial_source_trail.append(marker)
+            for marker in attempt.events or []:
+                if marker not in state.initial_events:
+                    state.initial_events.append(marker)
             xml_failure = state.failure("xml")
             xml_failure_message = (
                 xml_failure.message
@@ -633,8 +638,8 @@ class CopernicusClient(ProviderClient):
                     label="xml",
                     route_name="xml",
                     run=run_xml,
-                    failure_marker=fulltext_marker(self.name, "fail", route="xml"),
-                    success_markers=(fulltext_marker(self.name, "ok", route="xml"),),
+                    failure_event=fulltext_event(self.name, "fail", route="xml"),
+                    success_events=(fulltext_event(self.name, "ok", route="xml"),),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
                         f"Copernicus XML route was not usable ({failure.message}); attempting PDF fallback."
@@ -644,9 +649,9 @@ class CopernicusClient(ProviderClient):
                     label="pdf",
                     route_name="direct_pdf",
                     run=run_pdf,
-                    failure_marker=fulltext_marker(self.name, "fail", route="pdf"),
-                    success_markers=(
-                        fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+                    failure_event=fulltext_event(self.name, "fail", route="pdf"),
+                    success_events=(
+                        fulltext_event(self.name, "ok", route=PDF_FALLBACK),
                     ),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
@@ -701,13 +706,13 @@ class CopernicusClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_id = (
             normalize_doi(str((merged_metadata or {}).get("doi") or doi or ""))
             or normalize_doi(doi)
             or normalize_text(str(metadata.get("title") or ""))
-            or raw_payload.source_url
+            or raw_payload.content.source_url
         )
         body_result = (
             download_assets(
@@ -776,7 +781,7 @@ class CopernicusClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_metadata = dict(
             merged_metadata if isinstance(merged_metadata, Mapping) else metadata
@@ -788,8 +793,7 @@ class CopernicusClient(ProviderClient):
             content.route_kind if content is not None else ""
         ).lower()
         trace = list(
-            raw_payload.trace
-            or trace_from_markers([fulltext_marker(self.name, "ok", route="xml")])
+            raw_payload.trace or [fulltext_event(self.name, "ok", route="xml")]
         )
         warnings = list(raw_payload.warnings)
         if asset_failures:
@@ -914,9 +918,7 @@ class CopernicusClient(ProviderClient):
             asset_failures=list(artifacts.asset_failures),
             allow_related_assets=False,
             text_only=not pdf_assets,
-            skip_trace=trace_from_markers(
-                [download_marker("copernicus_assets_skipped_text_only")]
-            )
+            skip_trace=[download_event("copernicus_assets_skipped_text_only")]
             if not pdf_assets
             else [],
         )
@@ -927,46 +929,6 @@ __all__ = ["CopernicusClient", "ProviderContent", "RawFulltextPayload"]
 
 PROVIDER_BUNDLE = ProviderBundle(
     client_factory=CopernicusClient,
-    catalog=ProviderSpec(
-        name="copernicus",
-        display_name="Copernicus",
-        official=True,
-        domains=(),
-        doi_prefixes=("10.5194/",),
-        publisher_aliases=(
-            "copernicus",
-            "copernicus publications",
-            "copernicus gmbh",
-        ),
-        asset_default="body",
-        probe_capability="routing_signal",
-        provider_managed_abstract_only=False,
-        status_order=8,
-        domain_suffixes=("copernicus.org",),
-        xml_path_templates=("/articles/{volume}/{page}/{year}/{suffix}.xml",),
-        landing_path_templates=("/articles/{volume}/{page}/{year}/",),
-        pdf_path_templates=("/articles/{volume}/{page}/{year}/{suffix}.pdf",),
-        emits_html_managed_marker=False,
-        html_capable=False,
-        xml_root_tags=("article",),
-        xml_file_tokens=("copernicus", "10.5194"),
-        body_text_thresholds=BodyTextThresholds(min_chars=500),
-        routes=(
-            ProviderRouteSpec(name="metadata", kind="metadata"),
-            ProviderRouteSpec(name="xml", kind="xml"),
-            ProviderRouteSpec(
-                name="direct_pdf",
-                kind="pdf",
-                requires_pdf_conversion=True,
-            ),
-            ProviderRouteSpec(
-                name="assets",
-                kind="assets",
-                timeout_seconds=20,
-                concurrency=2,
-                transient_retries=2,
-            ),
-        ),
-    ),
-    sources=("copernicus_xml", "copernicus_pdf"),
+    catalog=_PROVIDER_DEFINITION.catalog,
+    sources=_PROVIDER_DEFINITION.sources,
 )

@@ -1,31 +1,31 @@
-"""Replay the publisher HTML through provider, service, CLI and MCP outputs."""
+"""Replay the publisher HTML through provider, service, CLI outputs."""
 
 from __future__ import annotations
-from dataclasses import replace
+
 import hashlib
 import json
-from pathlib import Path
 import re
-from bs4 import BeautifulSoup
+from pathlib import Path
+
 import pytest
+from bs4 import BeautifulSoup
+
 from paper_fetch import cli, service
 from paper_fetch.extraction.html._metadata import parse_html_metadata
 from paper_fetch.extraction.html.assets import (
-    AssetDownloadOptions,
     FIGURE_KIND,
+    AssetDownloadOptions,
     download_assets,
 )
-from paper_fetch.mcp._deps import default_mcp_deps
-from paper_fetch.mcp.fetch_tool import fetch_paper_payload
 from paper_fetch.models import EXTRACTION_REVISION, RenderOptions
 from paper_fetch.providers.base import ProviderContent, RawFulltextPayload
-from paper_fetch.providers.tandf import TandfClient
 from paper_fetch.providers.browser_workflow.asset_download import (
     plan_browser_asset_download,
 )
+from paper_fetch.providers.tandf import TandfClient
 from paper_fetch.resolve.query import ResolvedQuery
 from paper_fetch.runtime import RuntimeContext
-from paper_fetch.tracing import trace_from_markers
+from paper_fetch.tracing import trace_event
 from paper_fetch.workflow.types import FetchStrategy
 from tests.support._paper_fetch_support import RecordingTransport
 from tests.support.acquired_publisher_inputs import _record, _response
@@ -101,7 +101,7 @@ def replay(monkeypatch):
                         ],
                     },
                 ),
-                trace=trace_from_markers(["fulltext:tandf_html_ok"]),
+                trace=[trace_event("fulltext", "tandf_html", "ok")],
             )
 
         def download_related_assets(
@@ -189,7 +189,7 @@ def replay(monkeypatch):
     return client
 
 
-def test_python_cli_mcp_saved_semantics(replay, tmp_path, capsys):
+def test_python_cli_core_saved_semantics(replay, tmp_path, capsys):
     with RuntimeContext(env={}, download_dir=tmp_path / "api") as context:
         envelope = service.fetch_paper(
             DOI,
@@ -204,7 +204,7 @@ def test_python_cli_mcp_saved_semantics(replay, tmp_path, capsys):
         )
     assert envelope.article.quality.semantic_losses.formula_missing_count == 0
     wire = json.loads(envelope.to_json())
-    assert wire["article"]["quality"]["extraction_revision"] == EXTRACTION_REVISION
+    assert wire["quality"]["extraction_revision"] == EXTRACTION_REVISION
     out = tmp_path / "cli" / "paper.md"
     manifest = out.with_suffix(".json")
     assert (
@@ -235,61 +235,18 @@ def test_python_cli_mcp_saved_semantics(replay, tmp_path, capsys):
     record = json.loads(manifest.read_text())
     assert record["acceptance"]["overall"] == "complete", json.dumps(
         {
-            "asset": record["asset_summary"],
-            "losses": record["semantic_losses"],
-            "warnings": record["warning_codes"],
-            "failures": record["failure_codes"],
+            "asset": record["acceptance"]["asset"],
+            "losses": record["acceptance"]["content"]["semantic_losses"],
+            "warnings": record["acceptance"]["provenance"]["warning_codes"],
+            "failures": record["acceptance"]["provenance"]["failure_codes"],
         }
     )
     assert (
         record["output_artifacts"][0]["sha256"]
         == hashlib.sha256(out.read_bytes()).hexdigest()
     )
-    mcpdir = tmp_path / "mcp"
-    payload = fetch_paper_payload(
-        query=DOI,
-        modes=["article", "markdown"],
-        strategy={"asset_profile": "body", "require_full_size_body_assets": True},
-        include_refs="all",
-        max_tokens="full_text",
-        artifact_mode="markdown-assets",
-        download_dir=mcpdir,
-        save_markdown=False,
-        markdown_output_dir=str(mcpdir),
-        markdown_filename="paper.md",
-        deps=replace(
-            default_mcp_deps(),
-            build_runtime_env=lambda *a, **k: {},
-            service_fetch_paper=service.fetch_paper,
-        ),
-    )
-    assert payload["acceptance"]["overall"] == "complete"
-    saved = fetch_paper_payload(
-        query=DOI,
-        modes=["article", "markdown"],
-        strategy={"asset_profile": "body", "require_full_size_body_assets": True},
-        include_refs="all",
-        max_tokens="full_text",
-        artifact_mode="markdown-assets",
-        download_dir=mcpdir,
-        prefer_cache=True,
-        save_markdown=True,
-        markdown_output_dir=str(mcpdir),
-        markdown_filename="paper.md",
-        deps=replace(
-            default_mcp_deps(),
-            build_runtime_env=lambda *a, **k: {},
-            service_fetch_paper=service.fetch_paper,
-        ),
-    )
-    assert saved["acceptance"]["overall"] == "complete", saved["acceptance"]
-    assert saved["markdown"] is None  # Saved MCP replies intentionally omit body.
-    texts = [
-        envelope.markdown,
-        out.read_text(),
-        payload["markdown"],
-        (mcpdir / "paper.md").read_text(),
-    ]
+    receipt = json.loads(capsys.readouterr().out)
+    texts = [envelope.markdown, out.read_text(), Path(receipt["body_path"]).read_text()]
     for text in texts:
         images = re.findall(r"!\[Figure \d+\]\(([^)]+)\)", text)
         assert len(images) == 1
@@ -315,24 +272,20 @@ def test_real_formula_loss_cannot_report_complete(replay, tmp_path, fallback):
         image = formula.find("img")
         image["src"] = "https://www.tandfonline.com/math-0001.gif"
     replay.html = str(soup)
-    payload = fetch_paper_payload(
-        query=DOI,
-        modes=["article", "markdown"],
-        strategy={"asset_profile": "none"},
-        include_refs="all",
-        no_download=True,
-        download_dir=None,
-        artifact_mode="none",
-        deps=replace(
-            default_mcp_deps(),
-            build_runtime_env=lambda *a, **k: {},
-            service_fetch_paper=service.fetch_paper,
-        ),
-    )
-    assert payload["acceptance"]["overall"] == "degraded"
-    losses = payload["article"]["quality"]["semantic_losses"]
+    from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
+
+    with RuntimeContext(env={}, download_dir=tmp_path) as context:
+        envelope = service.fetch_paper(
+            DOI,
+            modes={"article", "markdown"},
+            strategy=FetchStrategy(asset_profile="none"),
+            context=context,
+        )
+    report = evaluate_fetch_acceptance(envelope, asset_profile="none")
+    assert report.overall.value == "degraded"
+    losses = envelope.to_dict()["quality"]["semantic_losses"]
     assert (
         losses["formula_fallback_count" if fallback else "formula_missing_count"] == 1
     )
     if not fallback:
-        assert payload["markdown"].count("[Formula unavailable]") == 1
+        assert envelope.markdown.count("[Formula unavailable]") == 1

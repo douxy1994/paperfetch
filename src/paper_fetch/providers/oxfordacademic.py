@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall
-
-from ..quality.access_boundary import raise_for_paywall
-
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from collections.abc import Mapping, Sequence
 from urllib.parse import parse_qsl, quote, urljoin, urlparse
 
 from ..config import (
@@ -34,14 +30,13 @@ from ..extraction.html.provider_rules import (
     ProviderHtmlRules,
 )
 from ..http import (
-    DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
+    PDF_MIME_TYPE,
     HttpRequestPolicy,
     HttpTransport,
-    PDF_MIME_TYPE,
     RequestFailure,
 )
-from ..http.provider_policy import provider_request_policy
 from ..http.headers import header_value
+from ..http.provider_policy import provider_request_policy
 from ..models import (
     AssetProfile,
     SourceKind,
@@ -49,18 +44,19 @@ from ..models import (
     metadata_only_article,
 )
 from ..models.render import rewrite_markdown_asset_links
-from ..provider_contracts import BodyTextThresholds, ProviderRouteSpec, ProviderSpec
 from ..pdf_limits import pdf_max_bytes
 from ..publisher_identity import normalize_doi
-from ..reason_codes import NO_RESULT, OK, PDF_FALLBACK
-from ..runtime import RuntimeContext
-from ..tracing import download_marker, fulltext_marker, trace_from_markers
-from ..utils import empty_asset_results, extend_unique, normalize_text
+from ..quality.access_boundary import propagate_paywall, raise_for_paywall
 from ..quality.html_availability import (
     HtmlQualityAssessor,
     availability_failure_message,
 )
+from ..reason_codes import NO_RESULT, OK, PDF_FALLBACK
+from ..runtime import RuntimeContext
+from ..tracing import TraceEvent, download_event, fulltext_event
+from ..utils import empty_asset_results, extend_unique, normalize_text
 from . import _oxfordacademic_html as oxford_html
+from ._definitions import PROVIDER_DEFINITIONS
 from ._payloads import build_provider_payload
 from ._pdf_common import (
     PdfFetchFailure,
@@ -68,8 +64,8 @@ from ._pdf_common import (
     pdf_asset_output_dir,
     pdf_asset_profile_from_context,
     pdf_fetch_result_assets,
-    pdf_fetch_result_warnings,
     pdf_fetch_result_from_response,
+    pdf_fetch_result_warnings,
 )
 from ._registry import ProviderBundle
 from ._waterfall import (
@@ -89,6 +85,8 @@ from .base import (
     map_request_failure,
     summarize_capability_status,
 )
+
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["oxfordacademic"]
 
 
 @dataclass(frozen=True)
@@ -381,7 +379,7 @@ class OxfordAcademicClient(ProviderClient):
         source_url: str,
         html_text: str | None,
         html_failure_message: str,
-        html_trace_markers: Sequence[str],
+        html_trace_events: Sequence[TraceEvent],
         context: RuntimeContext | None = None,
     ) -> RawFulltextPayload:
         candidates = self.pdf_candidates(
@@ -454,9 +452,9 @@ class OxfordAcademicClient(ProviderClient):
                     *pdf_fetch_result_warnings(pdf_result),
                     "Full text was extracted from Oxford Academic PDF fallback after the HTML route was not usable.",
                 ],
-                trace_markers=[
-                    *list(html_trace_markers),
-                    fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+                trace_events=[
+                    *list(html_trace_events),
+                    fulltext_event(self.name, "ok", route=PDF_FALLBACK),
                 ],
             )
 
@@ -525,7 +523,7 @@ class OxfordAcademicClient(ProviderClient):
                 source_url=source_url,
                 html_text=html_text,
                 html_failure_message=html_failure_message,
-                html_trace_markers=state.source_trail,
+                html_trace_events=state.events,
                 context=runtime_context,
             )
 
@@ -549,7 +547,7 @@ class OxfordAcademicClient(ProviderClient):
                 combined.code,
                 "Oxford Academic full text could not be retrieved. " + combined.message,
                 warnings=state.warnings,
-                source_trail=state.source_trail,
+                trace=state.events,
             )
 
         return run_provider_waterfall(
@@ -558,8 +556,8 @@ class OxfordAcademicClient(ProviderClient):
                     label="article_html",
                     route_name="direct_html",
                     run=run_article_html,
-                    failure_marker=fulltext_marker(self.name, "fail", route="html"),
-                    success_markers=(fulltext_marker(self.name, "ok", route="html"),),
+                    failure_event=fulltext_event(self.name, "fail", route="html"),
+                    success_events=(fulltext_event(self.name, "ok", route="html"),),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
                         f"Oxford Academic HTML route was not usable ({failure.message}); attempting PDF fallback."
@@ -569,11 +567,9 @@ class OxfordAcademicClient(ProviderClient):
                     label="pdf_fallback",
                     route_name="direct_pdf",
                     run=run_pdf_fallback,
-                    failure_marker=fulltext_marker(
-                        self.name, "fail", route=PDF_FALLBACK
-                    ),
-                    success_markers=(
-                        fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+                    failure_event=fulltext_event(self.name, "fail", route=PDF_FALLBACK),
+                    success_events=(
+                        fulltext_event(self.name, "ok", route=PDF_FALLBACK),
                     ),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                 ),
@@ -626,7 +622,7 @@ class OxfordAcademicClient(ProviderClient):
         )
         merged_metadata = dict(
             (content.merged_metadata if content is not None else None)
-            or raw_payload.merged_metadata
+            or raw_payload.content.merged_metadata
             or metadata
             or {}
         )
@@ -717,7 +713,7 @@ class OxfordAcademicClient(ProviderClient):
         article_id = (
             normalize_doi(str((merged_metadata or {}).get("doi") or doi or ""))
             or normalize_text(str(metadata.get("title") or ""))
-            or raw_payload.source_url
+            or raw_payload.content.source_url
         )
         concurrency = resolve_asset_download_concurrency(context.env)
         body_result = (
@@ -808,9 +804,7 @@ class OxfordAcademicClient(ProviderClient):
             asset_failures=[dict(item) for item in (asset_failures or [])],
             allow_related_assets=not text_only,
             text_only=text_only and not pdf_assets,
-            skip_trace=trace_from_markers(
-                [download_marker("oxfordacademic_assets_skipped_text_only")]
-            )
+            skip_trace=[download_event("oxfordacademic_assets_skipped_text_only")]
             if text_only and not pdf_assets
             else [],
         )
@@ -821,52 +815,10 @@ __all__ = ["OxfordAcademicClient"]
 
 PROVIDER_BUNDLE = ProviderBundle(
     client_factory=OxfordAcademicClient,
-    catalog=ProviderSpec(
-        name="oxfordacademic",
-        display_name="Oxford Academic",
-        official=True,
-        domains=("academic.oup.com",),
-        doi_prefixes=("10.1093/",),
-        publisher_aliases=(
-            "oxford academic",
-            "oxford university press",
-            "oxford university press (oup)",
-            "oup",
-        ),
-        asset_default="body",
-        probe_capability="routing_signal",
-        provider_managed_abstract_only=False,
-        status_order=14,
-        base_domains=("academic.oup.com",),
-        pdf_path_templates=(
-            "/doi/pdf/{doi}",
-            "/doi/epdf/{doi}",
-        ),
-        body_text_thresholds=BodyTextThresholds(min_chars=1200),
-        routes=(
-            ProviderRouteSpec(name="metadata", kind="metadata"),
-            ProviderRouteSpec(
-                name="direct_html",
-                kind="html",
-                timeout_seconds=DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-            ),
-            ProviderRouteSpec(
-                name="direct_pdf",
-                kind="pdf",
-                requires_pdf_conversion=True,
-            ),
-            ProviderRouteSpec(
-                name="assets",
-                kind="assets",
-                timeout_seconds=20,
-                concurrency=2,
-                transient_retries=2,
-            ),
-        ),
-    ),
+    catalog=_PROVIDER_DEFINITION.catalog,
     html_rules=ProviderHtmlRules(
-        name="oxfordacademic",
-        noise_profile=oxford_html.OXFORDACADEMIC_NOISE_PROFILE,
+        name=_PROVIDER_DEFINITION.rules_name,
+        noise_profile=_PROVIDER_DEFINITION.noise_profile,
         cleanup=ProviderCleanupRules(
             markdown_promo_tokens=oxford_html.OXFORDACADEMIC_MARKDOWN_PROMO_TOKENS,
             extraction_cleanup_selectors=oxford_html.OXFORDACADEMIC_EXTRACTION_CLEANUP_SELECTORS,
@@ -884,5 +836,5 @@ PROVIDER_BUNDLE = ProviderBundle(
             site_rule_overrides=oxford_html.OXFORDACADEMIC_SITE_RULE_OVERRIDES,
         ),
     ),
-    sources=("oxfordacademic_html", "oxfordacademic_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
 )

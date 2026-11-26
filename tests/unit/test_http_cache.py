@@ -1,5 +1,5 @@
 from __future__ import annotations
-from tests.support.http_cache import FakeHTTPResponse, build_http_error
+
 import concurrent.futures
 import gzip
 import json
@@ -10,19 +10,16 @@ import threading
 import unittest
 import urllib.error
 import urllib.parse
-import warnings
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from unittest import mock
-from paper_fetch import http as http_module
-from paper_fetch.providers import base as provider_base
+
 import urllib3
+
+from paper_fetch import http as http_module
+from paper_fetch.http.transport import request_cancel_check
+from paper_fetch.providers import base as provider_base
 from tests.support._logging_support import RecordCaptureHandler
-
-
-warnings.filterwarnings(
-    "ignore",
-    message=r"Implicitly cleaning up <HTTPError 429: 'HTTP 429'>",
-    category=ResourceWarning,
-)
+from tests.support.http_cache import FakeHTTPResponse
 
 
 def lower_header_map(headers: dict[str, str]) -> dict[str, str]:
@@ -30,6 +27,176 @@ def lower_header_map(headers: dict[str, str]) -> dict[str, str]:
 
 
 class HttpTransportCacheTests(unittest.TestCase):
+    def test_midstream_incomplete_read_retries_and_reports_exhaustion(self):
+        transport = http_module.HttpTransport()
+        self.addCleanup(transport.close)
+        url = "https://example.test/incomplete"
+
+        def incomplete():
+            response = FakeHTTPResponse(b"", url)
+            response.read = mock.Mock(side_effect=IncompleteRead(b"partial", 20))
+            return response
+
+        broken = incomplete()
+        with mock.patch.object(
+            transport,
+            "_perform_request",
+            side_effect=[broken, FakeHTTPResponse(b"complete", url)],
+        ) as dispatch:
+            response = transport.request(
+                "GET",
+                url,
+                retry_on_transient=True,
+                request_policy=http_module.HttpRequestPolicy(
+                    transient_backoff_base_seconds=0
+                ),
+            )
+        self.assertEqual(response["body"], b"complete")
+        self.assertTrue(broken.closed and broken.released)
+        self.assertEqual(dispatch.call_count, 2)
+
+        with (
+            mock.patch.object(
+                transport,
+                "_perform_request",
+                side_effect=lambda *a, **kw: incomplete(),
+            ) as dispatch,
+            self.assertRaises(http_module.RequestFailure) as caught,
+        ):
+            transport.request(
+                "GET",
+                url + "-exhausted",
+                retry_on_transient=True,
+                transient_retries=1,
+                request_policy=http_module.HttpRequestPolicy(
+                    transient_backoff_base_seconds=0
+                ),
+            )
+        self.assertEqual(dispatch.call_count, 2)
+        self.assertEqual(caught.exception.error_category, "connection_closed")
+        self.assertIs(caught.exception.retryable, True)
+
+    def test_incomplete_read_classification(self):
+        for error in (
+            IncompleteRead(b"data"),
+            urllib3.exceptions.IncompleteRead(4, 20),
+            RemoteDisconnected("Remote end closed the connection"),
+            urllib3.exceptions.ProtocolError("Response ended prematurely"),
+            urllib3.exceptions.ProtocolError("Read aborted", EOFError()),
+            urllib3.exceptions.ProtocolError(
+                "Connection broken", IncompleteRead(b"data")
+            ),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(
+                    http_module.classify_network_error(error), "connection_closed"
+                )
+                self.assertTrue(http_module.is_retryable_network_error(error))
+
+    def test_protocol_error_only_retries_confirmed_transient_failures(self):
+        transport = http_module.HttpTransport()
+        self.addCleanup(transport.close)
+        for error, category, retryable in (
+            (
+                urllib3.exceptions.ProtocolError(
+                    "Connection broken: ConnectionResetError(104)"
+                ),
+                "connection_reset",
+                True,
+            ),
+            (urllib3.exceptions.ProtocolError("aborted"), "unknown", False),
+            (BadStatusLine("NOT_HTTP"), "unknown", False),
+            (
+                urllib3.exceptions.ProtocolError(
+                    "Connection aborted.", BadStatusLine("NOT_HTTP")
+                ),
+                "unknown",
+                False,
+            ),
+            (
+                urllib3.exceptions.ProtocolError(
+                    urllib3.exceptions.LocationParseError("garbage")
+                ),
+                "unknown",
+                False,
+            ),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(http_module.classify_network_error(error), category)
+                self.assertEqual(
+                    http_module.is_retryable_network_error(error), retryable
+                )
+                with (
+                    mock.patch.object(
+                        transport, "_perform_request", side_effect=error
+                    ) as send,
+                    self.assertRaises(http_module.RequestFailure) as caught,
+                ):
+                    transport.request(
+                        "GET",
+                        "https://example.test/malformed",
+                        retry_on_transient=True,
+                        transient_retries=1,
+                        request_policy=http_module.HttpRequestPolicy(
+                            transient_backoff_base_seconds=0
+                        ),
+                    )
+                self.assertEqual(send.call_count, 2 if retryable else 1)
+                self.assertEqual(caught.exception.error_category, category)
+                self.assertIs(caught.exception.retryable, retryable)
+
+    def test_truncated_error_body_keeps_status_retry_after_and_method_policy(self):
+        transport = http_module.HttpTransport()
+        self.addCleanup(transport.close)
+        url = "https://example.test/truncated"
+        for method, status, expected_attempts, retryable in (
+            ("GET", 401, 1, False),
+            ("GET", 403, 1, False),
+            ("GET", 404, 1, False),
+            ("GET", 429, 2, True),
+            ("GET", 503, 2, True),
+            ("POST", 503, 1, False),
+            ("POST", 200, 1, False),
+        ):
+            with self.subTest(method=method, status=status):
+
+                def incomplete(*args, status=status, **kwargs):
+                    response = FakeHTTPResponse(
+                        b"", url, status=status, headers={"Retry-After": "0"}
+                    )
+                    response.read = mock.Mock(
+                        side_effect=urllib3.exceptions.ProtocolError(
+                            "Connection broken", IncompleteRead(b"partial")
+                        )
+                    )
+                    return response
+
+                with (
+                    mock.patch.object(
+                        transport, "_perform_request", side_effect=incomplete
+                    ) as send,
+                    self.assertRaises(http_module.RequestFailure) as caught,
+                ):
+                    transport.request(
+                        method,
+                        url,
+                        retry_on_rate_limit=True,
+                        rate_limit_retries=1,
+                        retry_on_transient=True,
+                        transient_retries=1,
+                        request_policy=http_module.HttpRequestPolicy(
+                            transient_backoff_base_seconds=0
+                        ),
+                    )
+                self.assertEqual(send.call_count, expected_attempts)
+                self.assertEqual(
+                    caught.exception.status_code, status if status >= 400 else None
+                )
+                self.assertEqual(
+                    caught.exception.retry_after_seconds, 0 if status >= 400 else None
+                )
+                self.assertIs(caught.exception.retryable, retryable)
+
     def test_discarded_response_is_closed_and_returned_to_the_pool(self) -> None:
         transport = http_module.HttpTransport()
         response = FakeHTTPResponse(b"redirect", "https://example.test/redirect")
@@ -839,20 +1006,18 @@ class HttpTransportCacheTests(unittest.TestCase):
     def test_retry_after_is_respected_once_for_rate_limited_requests(self) -> None:
         transport = http_module.HttpTransport(cache_ttl=0, cache_capacity=0)
         call_count = 0
-        rate_limited_error = build_http_error(
+        rate_limited_response = FakeHTTPResponse(
+            b"rate limited",
             "https://example.test/article",
             status=429,
             headers={"Retry-After": "1"},
-            body=b"rate limited",
         )
-        original_close = rate_limited_error.close
-        rate_limited_error.close = mock.Mock(side_effect=original_close)
 
         def fake_urlopen(request, timeout=20):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise rate_limited_error
+                return rate_limited_response
             return FakeHTTPResponse(b"ok", request.full_url)
 
         with mock.patch.object(transport, "_perform_request", side_effect=fake_urlopen):
@@ -868,27 +1033,25 @@ class HttpTransportCacheTests(unittest.TestCase):
         self.assertEqual(response["body"], b"ok")
         mocked_sleep.assert_called_once()
         self.assertAlmostEqual(mocked_sleep.call_args.args[0], 1.0, places=3)
-        rate_limited_error.close.assert_called_once_with()
+        self.assertTrue(rate_limited_response.released)
 
     def test_rate_limited_request_without_retry_after_uses_short_fallback_backoff(
         self,
     ) -> None:
         transport = http_module.HttpTransport(cache_ttl=0, cache_capacity=0)
         call_count = 0
-        rate_limited_error = build_http_error(
+        rate_limited_response = FakeHTTPResponse(
+            b"rate limited",
             "https://example.test/article",
             status=429,
             headers={},
-            body=b"rate limited",
         )
-        original_close = rate_limited_error.close
-        rate_limited_error.close = mock.Mock(side_effect=original_close)
 
         def fake_urlopen(request, timeout=20):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise rate_limited_error
+                return rate_limited_response
             return FakeHTTPResponse(b"ok", request.full_url)
 
         with mock.patch.object(transport, "_perform_request", side_effect=fake_urlopen):
@@ -908,7 +1071,7 @@ class HttpTransportCacheTests(unittest.TestCase):
             http_module.DEFAULT_TRANSIENT_BACKOFF_BASE_SECONDS,
             places=3,
         )
-        rate_limited_error.close.assert_called_once_with()
+        self.assertTrue(rate_limited_response.released)
 
     def test_transient_http_5xx_is_retried_with_exponential_backoff(self) -> None:
         transport = http_module.HttpTransport(cache_ttl=0, cache_capacity=0)
@@ -918,8 +1081,10 @@ class HttpTransportCacheTests(unittest.TestCase):
             nonlocal call_count
             call_count += 1
             if call_count <= 2:
-                raise build_http_error(
-                    "https://example.test/article", status=503, body=b"transient"
+                return FakeHTTPResponse(
+                    b"transient",
+                    "https://example.test/article",
+                    status=503,
                 )
             return FakeHTTPResponse(b"ok", request.full_url)
 
@@ -961,6 +1126,33 @@ class HttpTransportCacheTests(unittest.TestCase):
         self.assertEqual(call_count, 3)
         self.assertEqual(response["body"], b"ok")
         self.assertEqual(mocked_sleep.call_args_list, [mock.call(0.5), mock.call(1.0)])
+
+    def test_timeout_reading_http_error_body_is_retried(self) -> None:
+        transport = http_module.HttpTransport()
+        url = "https://example.test/article"
+        unavailable = FakeHTTPResponse(b"", url, status=503)
+        with (
+            mock.patch.object(
+                unavailable,
+                "read",
+                side_effect=urllib3.exceptions.ReadTimeoutError(None, url, "timed out"),
+            ),
+            mock.patch.object(
+                transport,
+                "_perform_request",
+                side_effect=[unavailable, FakeHTTPResponse(b"ok", url)],
+            ) as send,
+            mock.patch.object(http_module.time, "sleep") as sleep,
+        ):
+            response = transport.request(
+                "GET", url, retry_on_transient=True, transient_retries=1
+            )
+
+        self.assertEqual(response["body"], b"ok")
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(unavailable.closed)
+        self.assertTrue(unavailable.released)
+        sleep.assert_called_once_with(0.5)
 
     def test_urllib3_protocol_timeout_is_retried_with_exponential_backoff(self) -> None:
         transport = http_module.HttpTransport(cache_ttl=0, cache_capacity=0)
@@ -1207,18 +1399,20 @@ class HttpTransportCacheTests(unittest.TestCase):
 
         self.assertEqual(first_calls, 2)
 
-    def test_http_error_wrapper_is_closed_when_request_failure_is_raised(self) -> None:
+    def test_http_error_response_is_released_when_request_failure_is_raised(
+        self,
+    ) -> None:
         transport = http_module.HttpTransport(cache_ttl=0, cache_capacity=0)
-        server_error = build_http_error(
+        server_error = FakeHTTPResponse(
+            b"server error",
             "https://example.test/article",
             status=500,
             headers={},
-            body=b"server error",
         )
-        original_close = server_error.close
-        server_error.close = mock.Mock(side_effect=original_close)
 
-        with mock.patch.object(transport, "_perform_request", side_effect=server_error):
+        with mock.patch.object(
+            transport, "_perform_request", return_value=server_error
+        ):
             with self.assertRaises(http_module.RequestFailure):
                 transport.request(
                     "GET",
@@ -1226,7 +1420,7 @@ class HttpTransportCacheTests(unittest.TestCase):
                     headers={"Accept": "text/plain"},
                 )
 
-        server_error.close.assert_called_once_with()
+        self.assertTrue(server_error.released)
 
     def test_concurrent_get_requests_keep_cache_consistent(self) -> None:
         transport = http_module.HttpTransport(cache_ttl=30, cache_capacity=4)
@@ -1327,8 +1521,6 @@ class HttpTransportCacheTests(unittest.TestCase):
 
 
 def test_shared_transport_request_cancellation_is_context_local():
-    from paper_fetch.http.transport import request_cancel_check
-
     transport = http_module.HttpTransport()
     entered = threading.Barrier(2)
     cancelled = threading.Event()
@@ -1342,12 +1534,12 @@ def test_shared_transport_request_cancellation_is_context_local():
             if should_cancel:
                 cancelled.set()
                 try:
-                    transport._cancellable_sleep(1)
+                    transport.sleep_with_cancel(1)
                 except http_module.RequestCancelledError:
                     return "cancelled"
                 raise AssertionError("Cancellation was ignored")
             assert cancelled.wait(1)
-            transport._cancellable_sleep(0.01)
+            transport.sleep_with_cancel(0.01)
             return "finished"
         finally:
             request_cancel_check.reset(token)

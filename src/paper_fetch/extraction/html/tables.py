@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
+from typing import Any
+from urllib.parse import quote
 
+from bs4 import Tag
+
+from ...markdown.images import render_markdown_image
+from ...models import normalize_markdown_text
+from ...utils import normalize_text
+from ..markdown_render import table_format as markdown_table_format
 from ..table_grid import (
     TableCell,
     TableConversionReason,
     TableRow,
     normalize_table,
 )
-from ..markdown_render import table_format as markdown_table_format
-from ...models import normalize_markdown_text
-from ...utils import normalize_text
-from ...markdown.images import render_markdown_image
 from .inline import (
     render_html_inline_node,
     wrap_html_inline_text_fragment,
 )
 from .shared import attr_text
-
-from bs4 import Tag
 
 TABLE_PLACEHOLDER_PREFIX = "PAPER_FETCH_TABLE_PLACEHOLDER_"
 
@@ -37,8 +39,6 @@ def wrap_table_text_fragment(text: str, marker: str | None) -> str:
 def render_table_inline_node(node: Any, *, text_style: str | None = None) -> str:
     def image_markdown(child: Any) -> str | None:
         if isinstance(child, Tag) and child.name == "a" and child.get("href"):
-            from urllib.parse import quote
-
             href = quote(str(child["href"]), safe="/:#?=&%+@;,~!$*'[]")
             content = deepcopy(child)
             content.name = "span"
@@ -50,8 +50,8 @@ def render_table_inline_node(node: Any, *, text_style: str | None = None) -> str
             )
             return label if href == "#" else f"[{label}]({href})"
         from ..markdown_render.formulas import (
-            is_mathjax_tex_node,
             is_html_formula_container,
+            is_mathjax_tex_node,
             render_html_formula_container,
         )
 
@@ -75,8 +75,6 @@ def render_table_inline_node(node: Any, *, text_style: str | None = None) -> str
                     "image", str(child.get("alt") or "Image"), url
                 )
         return None
-
-    from copy import deepcopy
 
     node = deepcopy(node)
     if isinstance(node, Tag):
@@ -355,8 +353,25 @@ def render_table_markdown(
     label: str,
     caption: str,
     render_inline_text: RenderInlineTextFn = render_table_inline_text,
+    render_inline_html: RenderInlineTextFn | None = None,
 ) -> str:
-    table = table_node.find("table") if table_node.name != "table" else table_node
+    if table_node.name != "table":
+        tables = [
+            node
+            for node in table_node.find_all("table")
+            if node.find_parent("table") is table_node.find_parent("table")
+        ]
+        return "\n\n".join(
+            render_table_markdown(
+                node,
+                label=label if i == 0 else "",
+                caption=caption if i == 0 else "",
+                render_inline_text=render_inline_text,
+                render_inline_html=render_inline_html,
+            )
+            for i, node in enumerate(tables)
+        )
+    table = table_node
     if not isinstance(table, Tag):
         return ""
 
@@ -369,6 +384,31 @@ def render_table_markdown(
         heading_parts.append(normalized_caption)
     heading_line = " ".join(heading_parts).strip()
     lines = [heading_line, ""] if heading_line else []
+    if render_inline_html is not None and table.select_one("[rowspan], [colspan], img"):
+        # Markdown pipe tables have no merged cells. Emit only semantic table
+        # markup and let the caller render the contents of each original cell.
+        def render_rows(container: Tag) -> list[str]:
+            rendered = []
+            for row in table_rows(container, render_inline_text=render_inline_html):
+                cells = []
+                for cell in row:
+                    tag = "th" if cell["is_header"] else "td"
+                    spans = "".join(
+                        f' {key}="{cell[key]}"'
+                        for key in ("rowspan", "colspan")
+                        if cell[key] > 1
+                    )
+                    cells.append(f"<{tag}{spans}>{cell['text']}</{tag}>")
+                rendered.append("<tr>" + "".join(cells) + "</tr>")
+            return rendered
+
+        lines.append("<table>")
+        for group in table.find_all(["thead", "tbody", "tfoot"], recursive=False):
+            lines.extend([f"<{group.name}>", *render_rows(group), f"</{group.name}>"])
+        if not table.find(["thead", "tbody", "tfoot"], recursive=False):
+            lines.extend(render_rows(table))
+        lines.append("</table>")
+        return "\n".join(lines)
     rows = table_rows(table, render_inline_text=render_inline_text)
     lifted_spanners, rows = leading_full_width_spanner_rows(rows)
     for spanner in lifted_spanners:

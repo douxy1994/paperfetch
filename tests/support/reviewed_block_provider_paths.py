@@ -1,9 +1,14 @@
 """Shared test support; contains no collected tests."""
 
-from unittest import mock
 from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
 from paper_fetch import service
+from paper_fetch.config import BROWSER_PROFILE_DIR_ENV_VAR
 from tests.support._paper_fetch_support import FixtureProvider
+from tests.support.publisher_profiles import write_verified_ams_profile
 
 
 def _fetch_through_service(
@@ -27,11 +32,25 @@ def _fetch_through_service(
         side_effect=AssertionError("Cross-provider assets")
     )
     with ExitStack() as stack:
+        runtime_env = {}
+        if fixture.provider == "ams":
+            # Captured responses exercise provider behavior after authentication.
+            profile = Path(stack.enter_context(TemporaryDirectory()))
+            write_verified_ams_profile(profile)
+            runtime_env[BROWSER_PROFILE_DIR_ENV_VAR] = str(profile)
+            stack.enter_context(mock.patch.object(client, "env", runtime_env))
         stack.enter_context(
             mock.patch.object(service, "resolve_paper", return_value=resolved)
         )
         stack.enter_context(
             mock.patch.object(client, "fetch_metadata", return_value=metadata)
+        )
+        context = stack.enter_context(
+            service.RuntimeContext(
+                env=runtime_env,
+                download_dir=output_dir,
+                clients={fixture.provider: client, "crossref": crossref},
+            )
         )
         return service.fetch_paper(
             fixture.doi,
@@ -39,9 +58,5 @@ def _fetch_through_service(
             strategy=service.FetchStrategy(
                 allow_metadata_only_fallback=True, asset_profile=asset_profile
             ),
-            context=service.RuntimeContext(
-                env={},
-                download_dir=output_dir,
-                clients={fixture.provider: client, "crossref": crossref},
-            ),
+            context=context,
         )

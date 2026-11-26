@@ -7,14 +7,14 @@ import json
 import re
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable, Mapping
 
 from ..extraction.html import decode_html
-from ..extraction.html.signals import detect_html_block, summarize_visible_html
 from ..extraction.html.assets.figures import figure_download_candidates
+from ..extraction.html.signals import detect_html_block, summarize_visible_html
 from ..http.headers import header_value
 from ..models import AssetProfile
 from ..publisher_identity import normalize_doi
@@ -26,24 +26,26 @@ from .browser_runtime.types import BrowserRuntimeConfig
 from .browser_workflow.asset_download import (
     BrowserAssetDownloadPlan,
     BrowserAssetRecoveryContext,
+    _attempt_from_failure,
+    _matching_failure,
     download_browser_backed_related_assets,
 )
 from .browser_workflow.fetchers import (
     BrowserDocumentFetcherOptions,
     _MemoizedImageDocumentFetcher,
-    _SharedBrowserPageSession,
     _replace_runtime_shared_page_session,
     _restore_runtime_shared_page_session,
-)
-from .browser_workflow.shared import default_browser_workflow_deps
-from .browser_workflow.fetchers.image import (
-    _ImageFetchBudget,
-    _looks_like_image_response_payload,
+    _SharedBrowserPageSession,
 )
 from .browser_workflow.fetchers.context import (
     _browser_response_headers,
     _browser_response_status,
 )
+from .browser_workflow.fetchers.image import (
+    _ImageFetchBudget,
+    _looks_like_image_response_payload,
+)
+from .browser_workflow.shared import default_browser_workflow_deps
 
 IEEE_ASSET_ARTICLE_READY_TIMEOUT_SECONDS = 15.0
 IEEE_ASSET_ARTICLE_READY_POLL_MS = 250
@@ -534,3 +536,71 @@ def download_ieee_assets_with_browser(
 
 
 __all__ = ["download_ieee_assets_with_browser"]
+
+
+def annotate_ieee_preview(
+    result: Mapping[str, Any],
+    *,
+    direct_failures: list[dict[str, Any]],
+    browser_failures: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    assets = [dict(asset) for asset in list(result.get("assets") or [])]
+    failures = [dict(failure) for failure in list(result.get("asset_failures") or [])]
+
+    for outcome, recovered in [
+        *((asset, True) for asset in assets),
+        *((failure, False) for failure in failures),
+    ]:
+        direct_failure = _matching_failure(outcome, direct_failures)
+        browser_failure = _matching_failure(outcome, browser_failures)
+        browser_backend = normalize_text(
+            str(
+                outcome.get("browser_backend")
+                or (browser_failure or {}).get("browser_backend")
+                or ""
+            )
+        )
+        attempts: list[dict[str, Any]] = []
+        if direct_failure is not None:
+            attempts.append(_attempt_from_failure("direct", direct_failure))
+        if browser_failure is not None:
+            attempts.append(
+                _attempt_from_failure(
+                    "browser",
+                    browser_failure,
+                    browser_backend=browser_backend,
+                )
+            )
+        if recovered:
+            final_fetcher = normalize_text(
+                str(
+                    outcome.get("final_fetcher")
+                    or browser_backend
+                    or "selected_browser"
+                )
+            )
+            attempts.append(
+                {
+                    key: value
+                    for key, value in {
+                        "stage": "preview_fallback",
+                        "browser_backend": browser_backend or None,
+                        "content_type": outcome.get("content_type"),
+                        "reason": "recovered",
+                        "final_fetcher": final_fetcher,
+                    }.items()
+                    if value not in (None, "")
+                }
+            )
+        else:
+            attempts.append(
+                _attempt_from_failure(
+                    "preview_fallback",
+                    outcome,
+                    browser_backend=browser_backend,
+                )
+            )
+        if attempts:
+            outcome["recovery_attempts"] = attempts
+
+    return {"assets": assets, "asset_failures": failures}

@@ -6,12 +6,18 @@ The verified component retains the complete upstream source and LICENSE. Its
 `.dockerignore` symlink is materialized from the in-archive `.gitignore`.
 
 The component and private pure-Python dependencies remain SHA-256 locked.
-InvisiblePlaywright 0.47.1 and its required invisible-core 58.56.0 are installed
+InvisiblePlaywright 0.58.0 and its required invisible-core 68.80.0 are installed
 with the browser/full extra. The core's release seal verifies its Firefox engine.
 Windows/Linux x64 use Invisible's native Python protocol transport. macOS and
 ARM retain Camoufox 0.5.9 and the host Playwright shared-browser transport; no
 unsupported Invisible binary is downloaded. Host Playwright stays >=1.58,<1.63
 for Camoufox compatibility; it is not Invisible's browser protocol client.
+On macOS without an enabled system proxy, both the host-GPU probe and the owned
+browser explicitly use a direct connection. This avoids beta.42's unhandled
+empty PACURI read during Juggler startup while retaining configured system
+proxies. The in-memory probe adapter forwards the preference in its startup
+environment, before Juggler starts; installed packages and browser caches are
+unchanged.
 
 Both engines use the pinned upstream `src/challenge.py`: locator-based widget
 measurement and bounded polling replace the old ClickSolver/closed-shadow addon.
@@ -24,9 +30,9 @@ CPython 3.11–3.14. The solver algorithm, selectors and cooldowns are unchanged
 
 Invisible owns one browser/context directly. Initial navigation pumps the same
 owner loop so request cancellation can close it without crossing threads. Native
-profiles retain their PublisherProfileManager lease and directories; filtered
-JSON state retains its existing provider/acceptance owner. No state migration is
-performed. Invisible's export-only cookie size/session fields are omitted on
+profiles retain their PublisherProfileManager lease and directories. Authentication,
+preflight and fetch share the native directory; credential scopes use its trusted
+summary. Invisible's export-only cookie size/session fields are omitted on
 cookie import. Its unsupported APIRequestContext is supplied by the existing
 host HTTP lane with synchronized cookies; challenged GET recovery still happens
 in the same browser context, with the same one-retry policy.
@@ -39,6 +45,6 @@ Existing readiness, request deadlines, asset policy and unified acceptance remai
 authoritative. Operation evidence distinguishes detection, solver invocation,
 actual clicks, automatic verification and real response/download success. A DOM
 transition without a successful response is `awaiting_response`, not `cleared`.
-POSIX uses a request-owned exec shim to map Juggler pipe descriptors after
-CPython closes unrelated descriptors; no existing parent descriptor is replaced.
+On POSIX, invisible-core launches the request-owned browser and maps its
+Juggler pipe descriptors.
 Raw HTTP statuses are retained. No external captcha API credentials are used.

@@ -1,9 +1,9 @@
 ---
-title: "297_1.tif"
+title: "High throughput x-ray astronomy"
 authors: "Gorenstein, Paul"
 journal: "AIP Conference Proceedings"
 doi: "10.1063/1.39658"
-published: "1990/08/10"
+publication_dates: [{"kind": "unspecified", "value": "1990/08/10", "source": "citation_publication_date"}]
 source: "aip_pdf"
 has_fulltext: true
 content_kind: "fulltext"
@@ -11,7 +11,7 @@ has_abstract: false
 token_estimate: 7503
 ---
 
-# 297_1.tif
+# High throughput x-ray astronomy
 
 RESEARCH ARTICLE | AUGUST 10 1990
 

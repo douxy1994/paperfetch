@@ -1,15 +1,16 @@
 from __future__ import annotations
+
 from dataclasses import replace
-from tests.support.test_evidence import evidence_cache as cache
 from pathlib import Path
 from typing import Any
 from unittest import mock
+
 from paper_fetch.providers import browser_runtime
-from paper_fetch.providers.browser_workflow.shared import default_browser_workflow_deps
 from paper_fetch.providers import wiley as wiley_provider
+from paper_fetch.providers.browser_workflow.shared import default_browser_workflow_deps
 from paper_fetch.runtime import RuntimeContext
 from tests.golden_criteria import golden_criteria_asset
-
+from tests.support.test_evidence import evidence_cache as cache
 
 MARKDOWN_REVIEWED_FIXTURES = {
     "structure": "10.1111_gcb.16414",
@@ -91,8 +92,6 @@ def test_wiley_confirmed_403_html_passes_markdown_and_availability(
         user_agent=None,
         profile_dir=None,
         user_data_dir=None,
-        storage_state_path=None,
-        persist_storage_state=False,
     )
     browser_html = browser_runtime.BrowserFetchedHtml(
         source_url=landing_url,
@@ -183,8 +182,6 @@ def test_wiley_confirmed_403_extraction_failure_continues_next_candidate(
         user_agent=None,
         profile_dir=None,
         user_data_dir=None,
-        storage_state_path=None,
-        persist_storage_state=False,
     )
     provisional_review = {
         "status": 403,

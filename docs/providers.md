@@ -2,7 +2,7 @@
 
 本文说明 provider 能力、路由与回退、输出与下载策略，以及配置、限速和缓存。浏览器运行时配置见 [browser-backends.md](browser-backends.md)。
 
-部署入口见 [`deployment.md`](deployment.md)，架构说明见 [`architecture/overview.md`](architecture/overview.md)。agent 需要 provider/source/capability 名单时读取静态 `resource://paper-fetch/provider-catalog`。安装后的独立环境摘要见 skill 的 [`environment.md`](../skills/paper-fetch-skill/references/environment.md)。
+部署入口见 [`deployment.md`](deployment.md)，架构说明见 [`architecture/overview.md`](architecture/overview.md)。agent 需要 provider/source/capability 名单时运行 `paper-fetch doctor --catalog --json`。安装后的独立环境摘要见 skill 的 [`environment.md`](../skills/paper-fetch-skill/references/environment.md)。
 
 <a id="provider-canonical-sources"></a>
 provider 能力、API 约束、路由和 waterfall 的文档说明集中在本文；运行时身份与能力由 `paper_fetch.provider_catalog.PROVIDER_CATALOG` 及各 provider 的 `ProviderBundle` 管理。
@@ -25,16 +25,17 @@ provider 能力、API 约束、路由和 waterfall 的文档说明集中在本�
 | `wiley` | 依赖 Crossref merge | `selected-browser HTML -> browser-seeded publisher PDF/ePDF -> Wiley TDM API PDF` | HTML 路线支持 `none` / `body` / `all`；PDF/ePDF fallback 可提取 PDF 图片 | 中 | HTML 默认通过受管浏览器；TDM token 可在 browser runtime 不可用时继续官方 PDF lane |
 | `science` | 依赖 Crossref | `selected-browser HTML -> browser-seeded publisher PDF/ePDF` | HTML 路线支持 `none` / `body` / `all`；PDF/ePDF fallback 可提取 PDF 图片 | 中 | 与 Wiley 共用 selected-browser workflow；access gate 不满足时可降级 |
 | `pnas` | 依赖 Crossref | `selected-browser HTML -> browser-seeded publisher PDF/ePDF` | HTML 路线支持 `none` / `body` / `all`；PDF/ePDF fallback 可提取 PDF 图片 | 中 | HTML 首先直达 `https://www.pnas.org/doi/full/{doi}`，再按需尝试 `/doi/{doi}` 和 DOI resolver；HTML 不可用时继续 PDF/ePDF fallback |
-| `ams` | 依赖 Crossref | `DOI landing -> selected-browser HTML -> browser-seeded PDF fallback` | HTML 路线支持 `none` / `body` / `all`；正文 figure 优先 AMS `Download Figure` EPS/TIFF 源图并转 PNG，失败回退网页 JPG/PNG；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 中 | AMS 默认用受管浏览器打开 `journals.ametsoc.org/view/...xml` 并允许站点静默完成 JavaScript/WAF 验证；无保存状态也会尝试，有 provider storage-state 时自动复用；HTML 不可用时用同一 browser seed 尝试 `downloadpdf` PDF；通用 SICI DOI 提取会保留 `<...>` / `;` 后缀；显式忽略 `citation_xml_url`，不请求 `/doc/...xml`，不暴露 XML/JATS source；HTML 成功公开 `ams_html`，PDF fallback 成功公开 `ams_pdf` |
+| `ams` | 依赖 Crossref | `DOI landing -> selected-browser HTML -> browser-seeded PDF fallback` | HTML 路线支持 `none` / `body` / `all`；正文 figure 优先 AMS `Download Figure` EPS/TIFF 源图并转 PNG，失败回退网页 JPG/PNG；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 中 | AMS 默认用受管浏览器打开 `journals.ametsoc.org/view/...xml` 并允许站点静默完成 JavaScript/WAF 验证；联网前必须使用 `paper-fetch auth ams` 成功且原生 profile 重开验证通过的保存状态；缺少时 CLI 交互认证后继续，非交互及 Python 返回 `auth_required`；正文、附件与定向补图均受门禁约束；HTML 不可用时用同一 browser seed 尝试 `downloadpdf` PDF；通用 SICI DOI 提取会保留 `<...>` / `;` 后缀；显式忽略 `citation_xml_url`，不请求 `/doc/...xml`，不暴露 XML/JATS source；HTML 成功公开 `ams_html`，PDF fallback 成功公开 `ams_pdf` |
 | `mdpi` | 依赖 Crossref merge | `selected-browser HTML -> browser-seeded article PDF` | HTML 路线支持 `none` / `body` / `all`；PDF fallback 可提取 PDF 图片 | 中 | MDPI direct HTTP 常受 CDN 策略影响，主路径使用所选浏览器捕获公开 article HTML |
 | `ieee` | 依赖 Crossref merge + landing metadata | `direct landing -> selected-browser landing -> direct REST HTML -> selected-browser HTML -> direct PDF -> selected-browser PDF` | HTML 路线支持 `none` / `body` / `all`，figure/table/formula 和补充文件 direct-first browser recovery；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片 | 中 | direct 成功不启动浏览器；eligible asset failure 在同一论文页 context/page 中串行恢复并复用最新 cookie/Referer；不对 `404/410/429` 做 browser recovery，不处理 CAPTCHA、登录自动化或权限绕过 |
 | `arxiv` | arXiv ID + 默认 Atom API enrichment | `ID 解析 -> arXiv official HTML -> direct HTTP PDF -> metadata fallback` | HTML 路线对每个正文 figure 优先尝试 arXiv e-print source 包中的官方源图，无法匹配或访问时才回退 official HTML rendition；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/`；`all` 另下载同版本官方 Ancillary files | 中 | HTML front matter 在主路径内合并；默认使用内部 arXiv Atom API client 在 HTML/PDF 主链结束后补齐 metadata，失败只追加 warning、不影响已得到的 fulltext payload；HTML 成功公开为 `arxiv_html`，PDF fallback 公开为 `arxiv_pdf`；可识别的 ID 形态（含 `vN` 版本、`10.48550/arXiv.*` 等）见后文 arXiv 小节 |
 | `copernicus` | 依赖 Crossref merge + landing metadata | `landing HTML / DOI-derived URL -> NLM/JATS XML -> direct HTTP PDF -> metadata fallback` | XML 路线支持 `none` / `body` / `all`，figure 从官方 JATS `graphic`/rendition 中选择最高质量候选；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 强 | 开放获取 direct HTTP 路线，不需要登录态或本地浏览器运行时；XML 成功公开为 `copernicus_xml`，PDF fallback 公开为 `copernicus_pdf` |
 | `royalsocietypublishing` | Crossref/DOI browser HTML metadata merge | `selected-browser DOI HTML -> browser-seeded PDF -> metadata fallback` | HTML 路线支持 `none` / `body` / `all`；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 强 | Royal Society Publishing 通过 `10.1098/` DOI 和 `royalsocietypublishing.org` 路由；HTML 成功公开为 `royalsocietypublishing_html`，PDF fallback 公开为 `royalsocietypublishing_pdf`；需要 Playwright/browser runtime；显式不把 `citation_xml_url` 当作 XML/JATS 路线 |
+| `rsc` | Crossref | `浏览器 HTML → 浏览器 PDF → metadata_only` | HTML 路线支持 `none` / `body` / `all`，`all` 包含论文补充材料。PDF 路线在允许落盘时支持提取正文图片 | 中 | Royal Society of Chemistry 期刊通过 `10.1039/`、`pubs.rsc.org` 和 Crossref 出版者名称路由。公开来源为 `rsc_html` 和 `rsc_pdf`，支持 `paper-fetch auth rsc`。详见 [RSC](#rsc) |
 | `annualreviews` | 依赖 Crossref routing | `selected-browser landing/full-text HTML -> browser-seeded PDF -> provider-managed abstract_only -> metadata fallback` | HTML 路线支持 `none` / `body` / `all`；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 中 | Annual Reviews 通过 `10.1146/` DOI 和 `annualreviews.org` 域名路由，排除 Knowable Magazine / 非 article 样本；HTML 成功公开为 `annualreviews_html`，PDF fallback 公开为 `annualreviews_pdf`；需要 Playwright/browser runtime |
 | `plos` | 依赖 Crossref routing | `public JATS XML -> direct HTTP PDF -> metadata fallback` | XML 路线支持 `none` / `body` / `all`；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 强 | PLOS 通过 `10.1371/` DOI prefix 和 `journals.plos.org` 路由；XML 成功公开为 `plos_xml`，PDF fallback 公开为 `plos_pdf`；按 access review 不把 HTML 作为全文路线 |
 | `frontiers` | Frontiers domain / DOI routing | `canonical JATS XML -> canonical PDF -> landing discovery -> JATS XML/PDF -> metadata fallback` | XML 路线支持 `none` / `body` / `all`：正文图 direct-first；supplementary 仅在 `all` 归档，相对附件名通过同篇 supplemental-data 接口唯一匹配，无匹配时标为 `not_archived`；PDF fallback 可导出 PDF 图片 | 强 | Frontiers 通过 `10.3389/` DOI prefix 和 `www.frontiersin.org` 路由；XML 成功公开为 `frontiers_xml`，PDF fallback 公开为 `frontiers_pdf` |
-| `oxfordacademic` | DOI prefix/domain routing for Oxford Academic public articles | `direct HTTP article HTML -> direct HTTP PDF fallback -> metadata fallback` | HTML 路线支持 `none` / `body` / `all`，正文 figure/formula 和 supplementary 使用 Silverchair 共享资产下载器并 direct-first；下载后改写本地链接。PDF fallback 使用稳定 article-pdf URL，只接受已验证 PDF，并可导出 PDF 图片 | 中 | `oxfordacademic_html` / `oxfordacademic_pdf` |
+| `oxfordacademic` | DOI prefix/domain routing for Oxford Academic public articles | `direct HTTP article HTML -> direct HTTP PDF fallback -> metadata fallback` | HTML 路线支持 `none` / `body` / `all`，正文 figure/formula 和 supplementary 使用 Silverchair 共享资产下载器并 direct-first；下载后改写本地链接。支持独立 `target=supplementary`：通过 HTTP 获取附件索引并校验论文身份，复用 Oxford 附件发现与下载，不要求正文可读；正文付费页上的公开附件仍可获取。PDF fallback 使用稳定 article-pdf URL，只接受已验证 PDF，并可导出 PDF 图片 | 中 | `oxfordacademic_html` / `oxfordacademic_pdf` |
 | `acs` | 依赖 Crossref routing | `selected-browser Silverchair HTML -> browser-seeded publisher PDF/ePDF with browser-navigation direct PDF preflight -> provider-managed abstract_only` | HTML 路线支持 `none` / `body` / `all`，识别当前 `.article-body` / `.widget-ArticleFulltext`、`.fig.fig-section`、`.ref-list` 和 `.widget-ArticleDataSupplements`；PDF/ePDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 中 | ACS 通过 `10.1021/` DOI、用户指定的 `www.acs.org` 域和实际文章 host `pubs.acs.org` 路由，公开 source 为 `acs` |
 | `iop` | Crossref routing | selected-browser article HTML -> browser-seeded IOP PDF -> provider-managed abstract_only -> metadata fallback | HTML body figures plus two-stage supplementary downloads; PDF fallback assets | 中 | IOP uses 10.1088/ routing; Radware/hCaptcha pages are rejected; public sources only `iop_html` / `iop_pdf`; no IOP XML/TDM route is registered |
 | `aip` | 依赖 Crossref routing | `selected-browser AIP article HTML -> browser-seeded AIP PDF -> provider-managed abstract_only -> metadata fallback` | HTML 路线支持 `none` / `body` / `all`，优先最大宽度的官方 Silverchair `srcset` rendition；PDF fallback 在 `body/all` 且允许落盘时提取 PDF 图片到 `<doi>_assets/` | 中 | AIP 通过 `10.1063/` DOI 和 `pubs.aip.org` 路由；HTML 成功公开 `aip_html`，PDF fallback 公开 `aip_pdf`；官方未暴露原图时保留预览并给出机器原因 |
@@ -45,10 +46,10 @@ provider 能力、API 约束、路由和 waterfall 的文档说明集中在本�
 - 这张矩阵描述的是“当前代码里已经实现的 provider-owned waterfall”，不是“任意 DOI、任意运行环境都必然能拿到 publisher 全文”的承诺。
 - 尤其 `wiley` / `science` / `pnas` / `ams` / `annualreviews` / `acs` / `iop` / `aip` / `mdpi` / `tandf` 的浏览器与 PDF/ePDF 路径，仍受 publisher 访问权限、paywall/challenge 与远端站点行为影响。
 - Provider/source/domain/API/fallback marker、候选 URL 模板、HTML artifact 持久化、XML provider 推断与正文阈值的事实来源是 `paper_fetch.provider_catalog.ProviderSpec`。`SOURCE_PROVIDER_MAP` 登记实际 envelope / `ArticleModel.source` 值；例如 Springer HTML / PDF fallback 分别公开 `springer_html` / `springer_pdf`，二者都映射到 `springer` provider。
-- MCP 宿主不应从工具 description 或本文抽取名单；请通过 `resources/list` 发现并用 `resources/read` 读取静态 `resource://paper-fetch/provider-catalog`。该 JSON 直接从启动时构造的不可变 runtime `ProviderBundle`/catalog 投影，包含 provider/source、逐 route transport/timeout/concurrency/QPS/retry/acceptance/assets、status/preflight 能力和资产默认值；它不是本地就绪或远端可访证明。
+- CLI 宿主不应从工具 description 或本文抽取名单；使用 `paper-fetch doctor --catalog --json`。该 JSON 直接从启动时构造的不可变 runtime `ProviderBundle`/catalog 投影，包含 provider/source、逐 route transport/timeout/concurrency/QPS/retry/acceptance/assets、status/preflight 能力和资产默认值；它不是本地就绪或远端可访证明。
 - 浏览器 provider 共用受管 Byparr（Windows/Linux x64 为 Invisible，macOS/ARM 为 Camoufox），并在同次抓取的同一出版社各阶段复用 context；状态模式、配置和线程所有权分别见 [浏览器后端](browser-backends.md)与 [runtime](browser-runtime.md)。
 - Science、Wiley、PNAS、IEEE、AMS、MDPI、Royal Society、Annual Reviews、ACS、IOP、AIP、Taylor & Francis 的浏览器补充文件统一使用 `page_click`，从所在文章页或附件目录的已有链接/按钮串行下载。点击失败报告逐项诊断，不回退 HTTP 直链或 `BrowserContext.request.get()`；AMS 等纯 HTTP 分支及正文图片下载策略保持原行为。IOP 目录 HTML 与 IEEE multimedia JSON 是发现请求，继续使用 `context_request`。
-- PNAS 的 JSON 状态模式从材料索引链接通过同一 context request 收取原始附件；原生状态模式保留 `page_click`。
+- PNAS 材料附件统一使用原生 profile 的 `page_click` 下载。
 - 点击下载支持下载事件与内联文件响应，只捕获当前控件目标及其重定向链；结束后恢复文章页、关闭本次 popup、移除监听器。Wiley 保留 supporting accordion 的重绘/展开处理，IOP 保留目录页与附件 ID，IEEE 通过 Media/Multimedia/Supplemental Items 标签、文件名或附件 DOI 定位已有附件控件，并限定同源文件路径的跟踪参数差异，Annual Reviews 打开 Supplemental Material 标签，MDPI 优先点击页面可见的既有文件链接，附件仅在 supplementary modal 中时先展开该模态框，并保留实际点击的原始链接以对应资产 URL。成功与失败均记录点击页、原始链接及最终地址，成功记录在资产 `recovery_attempts` 中保留点击关联证据；所有文件仍经共享验收、预算与原子落盘。
 
 ### Copernicus
@@ -247,7 +248,7 @@ domain > publisher > DOI fallback
 - `DOI fallback`
   - 在前两类信号都不够时，才使用 DOI 前缀兜底。
 
-这些 provider 身份与能力配置统一来自 `paper_fetch.provider_catalog.PROVIDER_CATALOG`。Catalog 固定记录 provider 名称、展示名、official 标记、domain / DOI prefix / publisher alias、默认 asset 策略、probe 能力、abstract-only 策略和 MCP status 顺序；`publisher_identity`、workflow routing、默认 asset profile 与 provider status 列表都从这里派生。client factory 和 metadata probe short-circuit 是对应 `ProviderBundle` 持有的 typed callable，仅供 runtime registry 使用，不属于 catalog 的可序列化事实。
+这些 provider 身份与能力配置统一来自 `paper_fetch.provider_catalog.PROVIDER_CATALOG`。Catalog 固定记录 provider 名称、展示名、official 标记、domain / DOI prefix / publisher alias、默认 asset 策略、probe 能力、abstract-only 策略和 CLI status 顺序；`publisher_identity`、workflow routing、默认 asset profile 与 provider status 列表都从这里派生。client factory 和 metadata probe short-circuit 是对应 `ProviderBundle` 持有的 typed callable，仅供 runtime registry 使用，不属于 catalog 的可序列化事实。
 
 只有在 catalog、派生路由、registry、status 和测试中完成接入的 provider 才属于全文支持范围。
 未选中支持的官方 provider 时保持 Crossref metadata-only；选中后按该 provider 自有
@@ -258,7 +259,7 @@ waterfall 获取或降级，不转入通用全文下载器。
 - `resolve_paper().provider_hint` 表示“当前最可信的 provider 提示”。
 - 它来自 domain、publisher、DOI 信号综合判断。
 - 它不是“保证最终一定由该 provider 成功返回”的承诺。
-- 当 MCP 使用 structured `title` / `authors` / `year` resolve 时，Crossref title query 只包含 title；authors/year 分别作为候选消歧信号，不拼入标题字符串。
+- 当 CLI 使用 structured `title` / `authors` / `year` resolve 时，Crossref title query 只包含 title；authors/year 分别作为候选消歧信号，不拼入标题字符串。
 
 ### `crossref` 作为 signal 与 source 的区别
 
@@ -278,7 +279,7 @@ waterfall 获取或降级，不转入通用全文下载器。
 - 它限制最终允许进入的 provider fulltext 主链候选。
 - 它不阻止系统内部调用 `crossref` 做路由判断或 metadata-only fallback。
 - 如果显式设为 `["crossref"]`，行为会收敛成 Crossref-only。
-- 当前可显式指定的名称由 runtime catalog 校验；MCP 客户端从 `resource://paper-fetch/provider-catalog` 读取，不在本文维护第二份枚举镜像。
+- 当前可显式指定的名称由 runtime catalog 校验；CLI 依据 runtime catalog 校验，不在本文维护第二份枚举镜像。
 
 ## 抓取瀑布与回退语义
 
@@ -301,8 +302,8 @@ resolve
 ### 2. metadata 与路由
 
 - 系统会先尽可能拿到 Crossref metadata。
-- `elsevier` 和 `arxiv` 会参加 provider metadata probe；`arxiv` 通过项目内部 Atom API client 调用官方 arXiv API，使用 catalog 编译出的 60 秒超时、2 次 transient retry 与跨 worker/同 scope 至少 1 秒 pacing。每个 scope 使用串行 start gate；迟到的 `Retry-After` 移动队首后，后续 waiter 仍按实际起点间隔一秒，而不是在 cooldown deadline 一起放行。该调用获取 title、authors、abstract、published、categories、arXiv DOI、abs URL 和 PDF URL。
-- `springer`、`wiley`、`science`、`pnas`、`ieee`、`copernicus`、`ams`、`mdpi`、`royalsocietypublishing`、`annualreviews`、`plos`、`frontiers`、`oxfordacademic`、`acs`、`iop`、`aip`、`tandf` 在 `probe_official_provider()` 和 `probe_has_fulltext()` 中都只依赖 Crossref / landing-page / DOI 信号，不调用 publisher metadata API。
+- `elsevier` 和 `arxiv` 会参加 provider metadata probe；`arxiv` 通过项目内部 Atom API client 调用官方 arXiv API，使用 catalog 编译出的 60 秒超时、2 次 transient retry 与跨 worker/同 scope 至少 1 秒 pacing。每个 scope 使用串行 start gate；迟到的 `Retry-After` 移动队首后，后续 waiter 仍按实际起点间隔一秒，而不是在 cooldown deadline 一起放行。该调用获取 title、authors、abstract、publication_dates、categories、arXiv DOI、abs URL 和 PDF URL。
+- `springer`、`wiley`、`science`、`pnas`、`ieee`、`copernicus`、`ams`、`mdpi`、`royalsocietypublishing`、`rsc`、`annualreviews`、`plos`、`frontiers`、`oxfordacademic`、`acs`、`iop`、`aip`、`tandf` 在 `probe_official_provider()` 和 `probe_has_fulltext()` 中都只依赖 Crossref / landing-page / DOI 信号，不调用 publisher metadata API。
 - 最终会合并 primary / secondary metadata，统一生成正文抓取需要的元数据。
 
 ### 3. provider 全文主路径
@@ -312,7 +313,7 @@ resolve
   - 直接输入 LinkingHub 或 ScienceDirect 的 `/pii/{PII}` URL 时，resolve 阶段会提取 PII 并跳过 publisher landing 抓取；metadata 阶段改用 Elsevier Abstract PII API 补 DOI，再进入官方全文主路径。
   - PII XML/API fallback 只在 DOI XML/API 出现 transient / rate-limit 类失败，且 merged metadata 中能从 LinkingHub 或 ScienceDirect URL 提取 PII 时启用；它仍使用 Elsevier 官方 Article API。HTML 由 Elsevier 自行编排的 browser workflow 获取。
   - XML/API 成功时公开 `source="elsevier_xml"`；ScienceDirect HTML 成功时公开 `source="elsevier_html"`。浏览器引擎按平台选择，见[浏览器后端](browser-backends.md)。
-  - XML 通过全文与身份验收后，缺失的参考文献 DOI 按 Crossref 父论文参考文献、Crossref 书目查询、同篇 ScienceDirect 网页参考文献依次补全。父论文优先复用会话记录；reference key 关联必须无书目冲突，无可靠 key 时要求完整题名、首作者、年份一致，并核对可用卷页，只接受唯一匹配。网页需再次核验论文 DOI，并排除推荐文章。只填空缺并更新引用显示文本，不改变条目数量、编号或顺序；来源与匹配证据记录在 `reference_doi_completion` diagnostics 和 trace。使用当前请求剩余期限，补全失败保留 XML，不触发 PDF fallback；显式取消继续传播。模型转换不发起网络请求。
+  - XML 通过全文与身份验收后，只用 Crossref 补全缺失的参考文献 DOI。先匹配父论文书目（优先复用会话记录），再对有完整题名、首作者和年份的期刊条目按题名查询。只接受唯一且无书目冲突的匹配：父书目可按可靠 reference key 关联，按书目信息匹配时要求完整题名、首作者和年份一致，并核对可用卷页。保留 XML 引文文本、编号、顺序及已有 DOI，新增 DOI 附入原引文，来源与依据记入 `reference_doi_completion` diagnostics 和 trace。正常零命中记为 `info`，全文照常验收；服务故障或超时且零新增时记为 `unavailable`，验收为 `degraded`。部分命中保留成果，故障记入诊断。补全故障仍交付已验收的 XML 全文。补全最多使用 15 秒，受请求剩余期限约束，显式取消继续传播。模型转换只读取已记录的匹配。
   - HTML 候选优先已知 PII 页面，再尝试 landing URL 与 DOI resolver。正文导航正常加载图片、字体和媒体，headed/headless 策略一致。专用解析器保留作者、摘要、Highlights、关键词、`#body` 章节、附录、声明、图表、参考文献及补充材料；MathJax 原始 MathML 在页面准备钩子中绑定回对应渲染节点，再交共享转换器。
   - 浏览器 PDF 优先当前论文页面的下载控件，再尝试同 PII `/pdfft`；排除参考文献与推荐论文链接。HTML、图片、附件和 PDF 复用同一请求上下文。页面/CDN 不携带 API key；资产默认为 `none`。
   - CALS 表格通过共享 XML/grid normalizer 解析 `colspec`、多层 `<thead>`、`colname`、`namest/nameend` 和 `morerows`；同一表题下的多个 `tgroup` 使用各自列定义独立解析并按源顺序输出多个网格。可安全展开的跨度只记录正常规范化，不触发布局降级；仅冲突/不规则的分组退成可读列表，并按真实失败分组分别聚合 fallback/layout 质量信号。
@@ -356,10 +357,12 @@ resolve
   - Atypon 默认 PDF/ePDF 路径模板只在 `provider_catalog.ATYPON_DEFAULT_PDF_PATH_TEMPLATES` 维护；PNAS 仅追加自己的 download query 模板。
   - 成功时公开 `source="pnas"`。
 - `ams`
+  - 直接输入现代文章 URL 时，共享身份解析从文件名派生 `10.1175/` DOI，不请求 AMS 落地页。例如 `https://journals.ametsoc.org/view/journals/clim/35/18/JCLI-D-21-0790.1.xml` 解析为 `10.1175/jcli-d-21-0790.1`。仅接受 `journals.ametsoc.org` 及其子域的 `/view/journals/`、`/downloadpdf/journals/`、`/downloadpdf/view/journals/` 文章路径，支持卷期和 `aop/<文章编号>/<文章编号>`；AOP 目录编号须与文件名一致。文件名须为 `期刊代码-D-两位年份-数字稿号.数字版本.xml|pdf`，支持大小写和路径百分号编码。保留原始 query 与 landing URL（含查询参数和片段），显式完整 DOI 保持优先，旧 SICI URL 仍兼容。
+  - 身份解析后复用现有快速解析、缓存和认证门禁：未认证的非交互 fetch 返回 `auth_required`，交互认证成功后继续获取；兼容缓存不要求认证，`resolve` / `check` 不自动认证。
   - 固定顺序是 `Crossref/DOI landing -> selected-browser HTML -> browser-seeded AMS PDF fallback -> abstract-only / metadata-only`。
   - HTML 主路径直接启动受管浏览器请求 Crossref / DOI landing 的 `journals.ametsoc.org/view/journals/.../*.xml` 页面，让站点正常执行 JavaScript 并静默完成 AWS WAF 验证；不先发 direct HTTP article 请求。
-  - 无保存状态时仍会启动 provider-scoped 浏览器 profile；存在默认 profile storage-state 或显式 `PAPER_FETCH_AMS_STORAGE_STATE_JSON` 时自动复用。静默验证失败时可运行 `paper-fetch auth ams [--url ...]`，`paper-fetch browser-preflight --provider ams` 也会检查并保存相同 provider 状态。
-  - Browser HTML 失败、challenge、非 HTML 或正文不足时，provider 从 Crossref `citation_pdf_url`、landing/source URL 和已加载 HTML metadata 中收集 `downloadpdf` PDF candidate，再以同一 runtime/storage-state 和 browser context seed 获取真实 PDF。
+  - 联网获取前必须有 `paper-fetch auth ams [--url ...]` 成功且同一原生 profile 重开验证通过的状态；缺少时交互 CLI 先认证再继续，非交互与 Python 返回 `auth_required`。普通抓取或 browser-preflight 保存的状态不能替代认证标记。兼容缓存与已有本地文件可直接复用。
+  - Browser HTML 失败、challenge、非 HTML 或正文不足时，provider 从 Crossref `citation_pdf_url`、landing/source URL 和已加载 HTML metadata 中收集 `downloadpdf` PDF candidate，再以同一 runtime/profile 和 browser context seed 获取真实 PDF。
   - 页面声明的 `citation_xml_url` 被显式忽略：不解析、不请求 `/doc/journals/.../*.xml`，也不注册 XML 诊断或 `ams_xml` source。
   - HTML 正文通过 AMS HTML extractor 与质量门槛；正文不足时先尝试 browser-seeded PDF fallback，PDF 仍不可用时返回 provider failure 并交给上层 abstract-only / metadata fallback。
   - HTML extractor 优先保留 `#articleBody` / `.container-fulltext-display` 下完整正文，并清理下载按钮、citation、gallery 控件等页面 chrome。
@@ -407,7 +410,7 @@ resolve
   - 固定顺序是 `arXiv ID 解析 -> arXiv official HTML -> direct HTTP PDF fallback -> metadata-only`。
   - resolve 支持 `https://arxiv.org/abs/{id}`、`/html/{id}`、`/pdf/{id}`、`arXiv:{id}`、裸 `{id}` / `{id}vN`，以及 `10.48550/arXiv.{id}`。
   - DOI、URL、裸 ID 或已有 metadata 中能可靠推导 arXiv ID 时，会先构造最小 metadata：`doi`、`arxiv_id`、`landing_page_url`、`html_url`、`pdf_url`、`provider=arxiv`，随后执行 HTML -> PDF waterfall（`all` 且允许资产落盘时先核对摘要页并发现附件）；主链结束后默认通过内部 Atom API client 补充 metadata，使用 10 秒单次 I/O 超时、一次请求尝试和 1 秒节流，关闭该调用的瞬时错误与限流重试；普通失败只记录 warning/diagnostic，保留已得到的全文。独立 metadata 查询使用 60 秒及原重试策略。
-  - official HTML front matter 会补齐 `title`、`authors`、`abstract`、`published`、`primary_category`、canonical DOI、HTML/PDF URL；普通字段合并优先级是 arXiv API metadata > HTML front matter > derived arXiv URLs；作者保留完整有序列表：API 列表更长时使用 API，否则优先 HTML，不拼接不同姓名写法；显式或本次固定的 `vN` 标识和对应 URL 不被 enrichment 改为最新版，因此 API 不可用时也不应出现 `Untitled Article` 或 authorless arXiv fulltext。
+  - official HTML front matter 会补齐 `title`、`authors`、`abstract`、`publication_dates`、`primary_category`、canonical DOI、HTML/PDF URL；普通字段合并优先级是 arXiv API metadata > HTML front matter > derived arXiv URLs；作者保留完整有序列表：API 列表更长时使用 API，否则优先 HTML，不拼接不同姓名写法；显式或本次固定的 `vN` 标识和对应 URL 不被 enrichment 改为最新版，因此 API 不可用时也不应出现 `Untitled Article` 或 authorless arXiv fulltext。
   - official HTML 是主路径，直接请求 `https://arxiv.org/html/{id}`，抽取 Markdown、官方 bibliography references 和正文 figure 资产候选；可匹配到下载 URL 的正文 figure 会在原 caption 附近先以内联图片 Markdown 表达，下载后改写为 `body_assets/...` 本地链接；如果 official HTML 只有 `ltx_missing_image` 这类缺失图片占位符，会读取 `https://arxiv.org/e-print/{id}` source 包，按 LaTeX figure 顺序 / caption 匹配恢复图片或将 source PDF 图渲染为 PNG，再插回对应 figure caption 前；HTML 正文不足、非 HTML、不可访问或质量门控失败时直接继续 PDF fallback。
   - official HTML 渲染前会做 arXiv/LaTeXML 专用语义块预处理：`figure.ltx_table` 和裸 `table.ltx_tabular` 复用共享 HTML table renderer 输出 Markdown 表格或 key-value 行，单个全宽 `colspan` 标题行会提升为表格前普通文本，`ltx_listing` / algorithm block 输出标题与保留数学的逐行内容，并用 placeholder 保持原文位置；无法插回的位置会追加到文末并记录 warning。
   - official HTML 的 section kind 由清洗后的 `article.ltx_document` DOM 结构 hint 驱动：`References` / `Bibliography` 与 Data / Code Availability 继续按共享语义分类，其它由正文渲染链路输出的 article 标题默认作为正文；页面外部 metrics / citation chrome 不进入 arXiv HTML 解析范围。
@@ -419,15 +422,15 @@ resolve
 - `plos`：完整路径、来源和资产行为见上文 [PLOS](#plos)。
 
 - `frontiers`：完整路径、来源和资产行为见上文 [Frontiers](#frontiers)。
-URL query 解析 DOI 时会优先使用 URL 专用抽取：先读取 query parameter 中的 DOI 值，再从 path 抽取 DOI，并根据 provider catalog 的 `{doi}` / `{doi_quoted}` path templates 剥离 DOI 后面的固定 route token 或扩展名，例如 Frontiers `/full` / `/pdf` / `/xml`、IOP `/pdf`、Wiley `/fullpdf`、Springer `.pdf`。无法从 provider catalog 或显式 override 识别的后缀会保留，避免把未知 DOI suffix 当成 URL route 误删。
+旧版 RSC 文章 URL 直接使用路径中的文章号。其他 URL 解析 DOI 时会优先使用 URL 专用抽取：先读取 query parameter 中的 DOI 值，再从 path 抽取 DOI，并根据 provider catalog 的 `{doi}` / `{doi_quoted}` path templates 剥离 DOI 后面的固定 route token 或扩展名，例如 Frontiers `/full` / `/pdf` / `/xml`、IOP `/pdf`、Wiley `/fullpdf`、Springer `.pdf`。无法从 provider catalog 或显式 override 识别的后缀会保留，避免把未知 DOI suffix 当成 URL route 误删。
 
 ### 4. abstract-only / metadata-only fallback
 
-如果命中了 `elsevier`、`springer`、`wiley`、`science`、`pnas`、`ieee`、`arxiv`、`copernicus`、`ams`、`mdpi`、`royalsocietypublishing`、`annualreviews`、`plos`、`frontiers`、`oxfordacademic`、`acs`、`iop`、`aip`、`tandf` 之一：
+如果命中了 `elsevier`、`springer`、`wiley`、`science`、`pnas`、`ieee`、`arxiv`、`copernicus`、`ams`、`mdpi`、`royalsocietypublishing`、`rsc`、`annualreviews`、`plos`、`frontiers`、`oxfordacademic`、`acs`、`iop`、`aip`、`tandf` 之一：
 
 - 系统只会走该 provider 自己管理的 fulltext waterfall
 - provider 主链不可用或返回 `None` 后直接进入 metadata-only fallback
-- `springer` / `wiley` / `science` / `pnas` / `ams` / `annualreviews` / `acs` / `iop` / `aip` / `tandf` / `ieee` 如果只能确认摘要级内容，会返回 provider 自己的 `abstract_only` 结果，而不是再绕去通用 HTML；`mdpi`、`royalsocietypublishing`、`oxfordacademic`、`arxiv`、`copernicus`、`plos`、`frontiers` 与 `elsevier` 保持一致，HTML/XML/PDF 都不可用时进入通用 metadata-only fallback
+- `springer` / `wiley` / `science` / `pnas` / `ams` / `annualreviews` / `acs` / `iop` / `aip` / `tandf` / `ieee` 如果只能确认摘要级内容，会返回 provider 自己的 `abstract_only` 结果，而不是再绕去通用 HTML；`mdpi`、`royalsocietypublishing`、`rsc`、`oxfordacademic`、`arxiv`、`copernicus`、`plos`、`frontiers` 与 `elsevier` 保持一致，HTML/XML/PDF 都不可用时进入通用 metadata-only fallback
 
 如果没有命中这些 official provider：
 
@@ -439,7 +442,7 @@ URL query 解析 DOI 时会优先使用 URL 专用抽取：先读取 query param
 如果 provider 主链已经拿到 fulltext HTML：
 
 - provider fetch result 组装层会在构造 `ArticleModel` 前自动触发 HTML -> Markdown
-- `springer`、`wiley`、`science`、`pnas`、`ams`、`mdpi`、`royalsocietypublishing`、`annualreviews`、`oxfordacademic`、`acs`、`iop`、`aip`、`tandf`、`ieee`、`arxiv` 会优先复用各自 provider 专用的 HTML 解析器；`copernicus`、`plos` 和 `frontiers` 只在 XML 主路径使用专用 XML 解析器
+- `springer`、`wiley`、`science`、`pnas`、`ams`、`mdpi`、`royalsocietypublishing`、`rsc`、`annualreviews`、`oxfordacademic`、`acs`、`iop`、`aip`、`tandf`、`ieee`、`arxiv` 会优先复用各自 provider 专用的 HTML 解析器；`copernicus`、`plos` 和 `frontiers` 只在 XML 主路径使用专用 XML 解析器
 - 通用 HTML 转换只作为“已确认 fulltext HTML 但 provider 没有提供 Markdown”的兜底，不会变成任意 URL 的全文 fallback
 
 如果 provider PDF fallback 已经下载到真实 PDF，但 PDF Markdown 转换失败或结果为空：
@@ -453,7 +456,7 @@ URL query 解析 DOI 时会优先使用 URL 专用抽取：先读取 query param
 - 返回 metadata + abstract
 - `has_fulltext=false`
 - `warnings` 中显式说明已降级
-- `source_trail` 中会带 `fallback:metadata_only`
+- `trace` 中会有 `{stage:"fallback", component:"metadata_only", outcome:"info"}`
 - public `source` 通常会表现为 `metadata_only`；如果元数据里有摘要，模型质量层的 `content_kind` 可能归类为 `abstract_only`
 
 如果关闭这个开关，正文不可得会直接抛错。
@@ -469,28 +472,24 @@ URL query 解析 DOI 时会优先使用 URL 专用抽取：先读取 query param
   确认同篇正文付费墙后立即停止后续路线。
 - `ProviderClient.fetch_result()` 组装 raw payload、资产和 artifact；workflow
   传入同一 `artifact_store` 与 `context`，provider 通过现有 hook 处理局部差异。
-- `source` 是兼容来源名，不能独自证明具体路线。例如 Wiley 的 HTML、browser PDF
+- `source` 是粗粒度来源名，不能独自证明具体路线。例如 Wiley 的 HTML、browser PDF
   和 TDM PDF 都使用 `wiley_browser`；精确路线读取 `acquisition`，执行过程读取
-  `trace` / `source_trail`，见[公开输出字段](#public-output-fields)。
+  `trace`，见[公开输出字段](#public-output-fields)。
 
 ## 默认输出策略
 
-CLI、Python API、MCP 当前默认值如下：
+CLI、Python API 当前默认值如下：
 
-- CLI `--asset-profile=body`
-- Python API / MCP `strategy.asset_profile=null (provider default)`
+- CLI `--asset-profile=none`
+- Python API `strategy.asset_profile=null (provider default)`
 - `max_tokens="full_text"`
-- `include_refs=null`
-- MCP `modes=["article", "markdown"]`
-- MCP `prefer_cache=false`
-- MCP `no_download=false`
-- MCP `save_markdown=false`
+- CLI `include_refs="all"`；Python API `include_refs=null`
 
 ### `asset_profile`
 
 - `null` / omitted
   - 使用 provider default
-  - `springer` / `wiley` / `science` / `pnas` / `ieee` / `arxiv` / `copernicus` / `ams` / `mdpi` / `royalsocietypublishing` / `annualreviews` / `plos` / `frontiers` / `oxfordacademic` / `acs` / `iop` / `aip` / `tandf` 默认等价于 `body`
+  - `springer` / `wiley` / `science` / `pnas` / `ieee` / `arxiv` / `copernicus` / `ams` / `mdpi` / `royalsocietypublishing` / `rsc` / `annualreviews` / `plos` / `frontiers` / `oxfordacademic` / `acs` / `iop` / `aip` / `tandf` 默认等价于 `body`
   - 其他默认等价于 `none`
 - `none`
   - 不下载本地资产
@@ -512,13 +511,13 @@ CLI、Python API、MCP 当前默认值如下：
 - 共享 `pymupdf4llm` 输出作为原样正文 section 传递；所有层均不做格式清洗或内容修复。`include_refs` 只控制独立结构化引用，PDF 内的参考文献随正文保留；显式长度预算只截取原文前缀。完整约束见 [PDF 转换边界](extraction-rules.md#rule-pdf-conversion-boundary)。
 - `asset_profile=body|all` 且 artifact mode 允许资产落盘时，PDF/ePDF fallback 将转换器导出的图片保存到 `<doi>_assets/` 并作为正文 inline asset；只改写实际导出路径，保留图片 alt 与顺序。`asset_profile=none` 或 `artifact_mode=none` 不保存本地图片。
 - PDF fallback 不区分 supplementary，导出的图片统一按正文资产处理。明显过短或主要为 IEEE 授权页脚的转换结果会被拒绝；透明文本层可进入现有二次转换，不足时继续候选或 provider 降级。
-- PDF 渲染与 MCP 缓存使用独立修订标识，拒绝复用旧清洗结果；HTML 缓存策略不受影响。依赖版本由 `pyproject.toml` 与 `uv.lock` 管理。
+- PDF 渲染与 CLI 缓存使用独立修订标识，拒绝复用旧清洗结果；HTML 缓存策略不受影响。依赖版本由 `pyproject.toml` 与 `uv.lock` 管理。
 
 #### Provider HTML/XML 资产语义
 
 - `wiley` / `science` / `pnas` / `annualreviews` / `royalsocietypublishing` / `acs` / `iop` / `aip` / `mdpi` / `tandf` 的 selected-browser HTML 成功路径支持正文图、表和公式图片资产；Royal Society Publishing HTML 路线保留 Silverchair `div.fig-section` figure caption；IOP 从 `_online`/`_lr` 标准图链接派生 `_hr` 高分辨率候选，资产下载合约按 best-effort 记录。T&F 的动态表格只使用当前页面提供的同源 CSV action 或已加载的同页 payload。
 - 这些 browser-backed provider 以 selected-browser context 为 HTML 主链路；普通 HTTP 直连不是 HTML 主路径。
-- PNAS 正文图片不降级下载 preview；其余支持 preview 的 provider 优先 full-size/original，全部失败后才尝试 preview，preview 也通过同一个 seeded browser context 下载。已发现原图但访问失败时写入 `official_full_size_access_restricted`；官方页面/清单没有暴露原图时写入 `official_full_size_not_exposed`，两者都随 asset provenance 进入 cache/MCP/live JSON，preview 不会被误标为 full-size。
+- PNAS 正文图片不降级下载 preview；其余支持 preview 的 provider 优先 full-size/original，全部失败后才尝试 preview，preview 也通过同一个 seeded browser context 下载。已发现原图但访问失败时写入 `official_full_size_access_restricted`；官方页面/清单没有暴露原图时写入 `official_full_size_not_exposed`，两者都随 asset provenance 进入 cache/CLI/live JSON，preview 不会被误标为 full-size。
 - AMS 走 selected-browser HTML；正文资产复用已加载正文页的浏览器上下文，失败时再按共享 browser asset recovery 顺序回退。
 - T&F 的图片导航回退在响应 `commit` 后读取并验证原始图片字节，避免 Firefox 图片文档未发出 `DOMContentLoaded` 时每图等待 10 秒并转为 canvas 导出；其它 provider 的导航策略、资产候选和访问约束不变。
 - `ams` 的正文 figure 和 image-only table 会在原 DOM 位置渲染图片块；正文已消费的 figure / table 资产不会再追加到尾部附录。
@@ -527,8 +526,8 @@ CLI、Python API、MCP 当前默认值如下：
 - `ams` MathJax 渲染层只作为公式转换输入或 fallback 来源，不应和 LaTeX / MathML 结果重复出现在正文里；display equation label 只来自源站明确编号，不为无编号公式合成。
 - arXiv 源图、caption 原位展示与 official HTML 回退见[全文主路径](#3-provider-全文主路径)；direct 图片请求使用图片友好的 `Accept`，并发上限为 `min(PAPER_FETCH_ASSET_DOWNLOAD_CONCURRENCY, 2)`，网络异常只重试一次，不重试 404 或非图片 payload。
 - preview 是否接受以结构化 `preview_accepted` 为准，既可来自尺寸门槛，也可来自 provider 明确的质量策略；不能只看 tier 或尺寸自行推断。
-- `preview_accepted` 作为公开 asset 字段保留到 cache/MCP；资产摘要把 preview 拆为 `accepted_preview` 与 `fallback_preview`，并强制二者之和等于兼容字段 `preview`。只有 accepted preview 且没有其它 issue 时，asset acceptance 仍为 complete。
-- `issue_codes` 是 golden review、acceptance、manifest 与 MCP 的唯一稳定资产分类来源：真实下载失败使用 `asset_download_failure`，fallback/conversion 保真损失使用 `asset_fidelity_degraded`，占位证据使用 `asset_placeholder_suspected`，明确请求归档但终态只有远端链接使用 `asset_remote_only`。普通 warning 文案和 preview 总数不参与机器分类。
+- `preview_accepted` 作为公开 asset 字段保留到 cache/CLI；资产摘要把 preview 拆为 `accepted_preview` 与 `fallback_preview`，并强制二者之和等于兼容字段 `preview`。只有 accepted preview 且没有其它 issue 时，asset acceptance 仍为 complete。
+- `issue_codes` 是 golden review、acceptance、manifest 与 CLI 的唯一稳定资产分类来源：真实下载失败使用 `asset_download_failure`，fallback/conversion 保真损失使用 `asset_fidelity_degraded`，占位证据使用 `asset_placeholder_suspected`，明确请求归档但终态只有远端链接使用 `asset_remote_only`。普通 warning 文案和 preview 总数不参与机器分类。
 - 小图标和占位图仍会作为 preview fallback 失败或降级信号。
 - IEEE dynamic HTML 成功路径从 cleaned `#article` fragment 抽取正文图、表和公式资产。
 - IEEE 正文资产按去 query/fragment 且归一 `-small/-large/-full/-thumb/-thumbnail/-preview` 后缀的 mediastore path 建立首选 identity，再回退 anchor 与 kind+label。direct 与 browser recovery 共用该 identity，恢复结果覆盖原逻辑记录的本地路径/尺寸/tier/provenance，保留原 caption/anchor/顺序，最终 body identity 必须唯一。探测批次、后续下载及重试结果的合并也使用该 identity；相同占位标题或 caption 不会合并不同图片，也不会清除另一图片的失败记录。
@@ -589,7 +588,7 @@ CLI、Python API、MCP 当前默认值如下：
 - HTML/XML 文章组装阶段也会用 `article.assets[*]` 把正文里的远程 figure / table / formula image 链接改写为已下载本地路径，再做 Markdown 图片块边界和短 alt 归一化。PDF 只改写实际导出资产路径，保留转换器 alt、顺序和正文格式。
 - XML figure/table/supplement 组装继承实际下载记录，再覆盖标题、caption 和链接等源语义；不得丢失 `asset_timing`、tier、fetcher、尺寸和字节数。未知 browser backend 保留空值，实际 fetcher 才使用 `selected_browser` 兜底，不能把 `None` 转成后端名称。并发资产的累计耗时与整篇墙钟时间分别解释。
 - 下载资产会保留 `download_tier`、`download_url`、`original_url`、`preview_url`、`full_size_url`、`content_type`、`downloaded_bytes`、`width`、`height`，以及可选的 `browser_backend`、`final_fetcher`、`recovery_attempts`、`asset_route` 与质量 provenance。成功与失败项还包含不带 URL 的 `asset_timing`：queue、candidate resolution、DNS policy validation、connect-to-headers/TTFB、body stream、browser recovery、retry wait、conversion、save、total 毫秒及终态。
-- 下载失败的资产会保留到 `article.quality.asset_failures` 与顶层 `quality.asset_failures`。
+- 下载失败的资产会保留到 `quality.asset_failures` 与顶层 `quality.asset_failures`。
 - 失败诊断包含 `status`、`content_type`、`title_snippet`、`body_snippet` 和 `reason`。Cloudflare challenge 只记录失败并进入普通候选/seed refresh retry。
 - 图片 payload MIME 识别由 `filetype` 负责，JPEG/PNG/GIF/WebP 尺寸读取由 `imagesize` 负责；无法识别时仍按 unknown/空宽高处理，不引入 Pillow。
 - `wiley` / `science` / `pnas` / `ams` / `annualreviews` / `acs` / `iop` / `aip` / `mdpi` / `tandf` 正文图片主链路通常输出 `download_tier="full_size"` 或 `download_tier="preview"`；AMS EPS/TIFF `Download Figure` 源图转换成功时输出 `download_tier="source_converted"`。
@@ -611,69 +610,34 @@ CLI、Python API、MCP 当前默认值如下：
 提取修订号由 `paper_fetch.models.schema.EXTRACTION_REVISION` 管理；旧修订 sidecar
 不能作为当前请求复用，既有文件不会被主动删除。
 
-<a id="mcp-download-and-markdown-save"></a>
-### 下载行为
+## 文件交付与缓存
 
-CLI 主输出、artifact 与命令组合的用户语义见 [`cli.md`](cli.md)；本节只记录 provider/runtime 侧的下载和 artifact 保留规则。
+普通 CLI 抓取默认 temporary_read，独立临时目录交付全文与逐篇 manifest，stdout 返回简短回执，无正文图片下载和持久缓存。显式格式、目录及资产参数优先；细节见 [CLI](cli.md)。缓存沿用身份、文件与 credential scope 核验，新索引使用通用名称，旧索引仅兼容读取。
 
-- CLI `--artifact-mode` 和 MCP `artifact_mode` 控制 provider artifact 保留范围，`--asset-profile` / `strategy.asset_profile` 只控制本地内容资产下载范围；`asset_profile=none` 不会主动移除 Markdown 中可解析的远程图片链接。
-- `--require-local-body-assets` / `strategy.require_local_body_assets=true` 要求 `body|all` 中全部需要独立 binary 文件的正文逻辑资产落盘且无 failure/not-archived/remote-only；没有 remote/failure 且已以内联语义完成的 table/formula/figure 不进入文件分母。`--require-full-size-body-assets` / `strategy.require_full_size_body_assets=true` 还拒绝 accepted/fallback preview，并自动隐含 local。两项默认关闭，只改变 asset/overall acceptance；不把已经取得的全文改成 fetch failure。
-- `markdown-assets` 是 CLI 和 MCP `fetch_paper` 默认值：保存 Markdown 和资产策略允许的本地资产，不保存 provider 原始 HTML/XML 或额外格式副本；HTTP transport 缓存只存在于当前进程内。未显式传 `--output` 且指定 `--output-dir` 时写入的 CLI 主输出文件不属于额外副本。
-- 当正文来自 `pdf_fallback` 时，`markdown-assets` 仍会保存 PDF 源文件；文件名优先使用 provider 抓取后合并的标题、作者和年份元数据，缺失时再回退到进入 provider 前的 metadata/DOI。PDF fallback 的 Markdown 转换质量通常低于 XML/provider HTML，需要保留来源便于溯源和排查。
-- Browser-backed 正文图片下载对单图有总预算；seed warm、browser page fetch、request-context fetch、直接导航和 image wait 不简单累加长 timeout。Seeded browser PDF fallback 在进入 PDF 下载前只做 lightweight warm 采集 cookies/user-agent/final URL；当 warm 已经拿到 cookie seed 时，后续 PDF 抓取只传 cookies/referer，不重复导航同一个 seed URL。
-- `all` 保留完整调试 artifact：provider HTML/PDF、辅助 artifact和 provider structured sidecar 都可落盘；MCP fetch-envelope sidecar/cache-index 仍按 MCP adapter cache 语义单独管理。
-- `none` 不保存 provider artifact 或资产；显式 `--output <path>`、`--save-markdown`，以及未显式 `--output` 时由 `--output-dir` 承接的 CLI 主输出仍可写文件。MCP 中 `artifact_mode="none"` 仍可写 fetch-envelope sidecar/cache-index 以支持 `prefer_cache`、`list_cached` 和 `get_cached`。
-- MCP cache index 读取会校验 index version；旧版、未知版或坏 schema 不会被默认信任或自动迁移。`list_cached()` 与 `get_cached(doi)` 只读当前显式 `download_dir` 内的当前索引；sidecar、Markdown 和资产在成功写入后按 DOI 显式增量注册。
-- 本地 Markdown 的 DOI 归属只能由两种证据建立：`save_markdown=true` 成功后以 fetch envelope 的已知 DOI 和实际写入路径显式注册，或文件开头的 YAML front matter 经 PyYAML 解析后提供当前完整身份与 acquisition 字段。文件名、正文中的 DOI 字符串和同目录关系都不是归属证据；坏 YAML、错误 DOI、缺字段、旧版本或目录外路径不会进入该 DOI 的结果。
-- DOI 证明和查询比较统一使用 `normalize_doi()`，因此 DOI URL、大小写和 DOI 合法特殊字符使用同一身份。缓存读取局限在调用方传入的 `download_dir`，不会跨 scope 搜索或触发网络。scope 检查接受同一根目录的系统等价路径别名（例如 macOS 的 `/var/...` 与 `/private/var/...`），index 中仍记录 canonical 路径；scope 根以下的 symlink 与目录外路径继续拒绝。
-- `get_cached(doi)` 的 `preferred.markdown` 只从上述可证明条目选择：当前仍有效且 `has_fulltext=true`、`content_kind="fulltext"` 的版本优先，其次按 front matter 的 `completed_at`（缺失时使用文件 mtime）选择最新版本。Cache entry 会附带 `identity_proof`；Markdown entry 还会附带 `source`、`has_fulltext`、`content_kind`、`completed_at` 和 `content_sha256`。
-- `get_cached` 默认 `detail="full"`、`preferred_only=false`，原有 `entries` / `preferred` / index 字段不变。`preferred_only=true` 只返回优选 Markdown/primary entry 数组；`detail="compact"` 完全省略 `entries`、正文、sidecar payload 和资产数组，改为返回优选 entry、`entry_summary`、内容/置信度、acceptance/asset/warning 摘要以及 request fingerprint。
-- fetch-envelope 以 DOI + request fingerprint 保存多版本 sidecar；`modes/strategy/include_refs/max_tokens` 与单向 credential capability scope 共同参与 fingerprint，不同请求以及 public/token/storage-state scope 可以并存且不互相覆盖。cache entry 与请求命中仍是两个状态：`status=hit` 只证明当前 `download_dir` 中存在 DOI 归属可证明的条目；`request_satisfied=true` 还要求 sidecar version、extraction revision、credential scope 和 payload DOI 有效，且 `cached_request_matches()` 与 payload modes 满足本次请求。compact 调用必须传与后续 fetch 相同的四组请求参数；它只总结当前快照，不证明任意未来请求。
-- sidecar 的 `missing/corrupt/unreadable/version_mismatch/extraction_revision_mismatch/doi_mismatch/invalid_scope` 都结构化报告并禁止请求复用。错误 scope 或无身份可证明条目返回正常 miss，不跨目录搜索、不触发网络，也不伪装成工具失败。
-- CLI 的 `--output-dir` 是默认主输出、Markdown、PDF fallback 来源文件和本地资产目录；在 `--artifact-mode all` 下也会接收 provider HTML/PDF/图片等调试 artifact。未显式传 `--output` 且指定 `--output-dir` 时，CLI 会把主输出写入该目录，文件名使用安全化论文 stem 加 `.md`、`.json` 或 `.both.json` 后缀，不向 stdout 打印正文；显式 `--output -` 会强制保留 stdout，显式 `--output <path>` 则使用该路径作为主输出。
-- MCP `download_dir` 是 cache/artifact scope，不是 CLI `--output-dir` 那样的主输出目录；MCP 只有 `save_markdown=true` 才会单独写 Markdown 主体文件。
-- MCP fetch-envelope sidecar/cache-index 是 adapter cache，不按 provider artifact 处理；JSON 写入复用 `ArtifactStore` 的原子 writer，但不受 `artifact_mode=markdown-assets|none` 禁止。
-- 当 artifact mode 或 MCP `no_download=true` 禁止资产落盘时，即使 `asset_profile` 是 `body` / `all`，资产也不会落盘。
-- 没有本地文件时，Markdown 可保留 provider 已解析出的远程图片链接；只有无法解析远程图片时才退回 captions-only 或不展示资源链接。
-- MCP `no_download=true` 会让 service/provider 阶段使用 `RuntimeContext(download_dir=None)`，因此不会写 provider payload、PDF、HTML、资产或 fetch-envelope sidecar；`prefer_cache=true` 仍可显式读取已存在的 fetch-envelope sidecar。
-- MCP `save_markdown=true` 是独立的 Markdown 保存步骤：成功时写 `.md`、用 envelope DOI 与实际路径显式注册 cache entry，并追加 `download:markdown_saved`；没有 fulltext Markdown 时不写文件，追加 `download:markdown_skipped_no_fulltext`。显式注册记录内容 SHA-256；文件之后发生变化时必须由匹配的当前结构化 front matter 重新证明身份，否则条目失效。
-- MCP `save_markdown=true` 的工具响应默认是紧凑结果：`markdown=null`、`article=null`，不把全文正文或 article sections 放入当前上下文；响应仍保留 `metadata`、`quality`、`warnings`、`source_trail`、`trace` 和 `token_estimate_breakdown` 等诊断字段。
-- 单篇 MCP `fetch_paper(save_markdown=true)` 不返回独立保存路径字段；路径可从 `list_cached` / `get_cached` 查询，批量结果则通过 `output_artifacts` 返回。
-- MCP `save_markdown=true` 时，即使 `strategy.asset_profile=body|all`，工具结果也不会额外附带 inline `ImageContent`；图片资源仍可按资产策略下载到本地，并由保存的 Markdown 引用。
-- `no_download=true` 与 `save_markdown=true` 同时使用时，只允许 Markdown 保存步骤落盘；provider payload、资产和 fetch-envelope sidecar 仍保持关闭。
-
-<a id="provider-原始-html-artifact"></a>
-### Provider 原始 HTML artifact
-
-- 当 `artifact_mode=all` 且允许落盘，声明了 `ProviderSpec.persist_provider_html=True` 的 provider 抓取链拿到 publisher article HTML 时，`ArtifactStore` 会把可信的原始正文 HTML 单独落盘；当前由 Springer 和 arXiv 声明。
-- 如果 `download_dir` 本身就是 DOI slug 文章目录，文件名是 `original.html`；否则文件名是 `<doi_slug>_original.html`。
-- `*_assets/` 目录仍可以包含 figure page、table page、redirect page 或辅助 HTML；这些文件不能被当成可信的正文原文源文件。
-
-<a id="public-output-fields"></a>
 ## 公开输出里最重要的字段
 
 这些字段最适合拿来判断结果质量和来源：
 
 - `source`
-  - 粗粒度公开来源，完整当前枚举与 provider 映射从 `resource://paper-fetch/provider-catalog` 的 `source_provider_map` 读取；`metadata_only` 只在 `FetchEnvelope.source` 的 metadata fallback 中出现。
-  - 这是兼容字段，不区分同一 provider 下的 API、direct HTTP、browser、HTML/XML/PDF 等精确抓取路线；既有值保持不变。
+  - 粗粒度公开来源，完整当前枚举与 provider 映射从 `paper-fetch doctor --catalog --json` 的 `source_provider_map` 读取；`metadata_only` 只在 `FetchEnvelope.source` 的 metadata fallback 中出现。
+  - 这是粗粒度字段，不区分同一 provider 下的 API、direct HTTP、browser、HTML/XML/PDF 等精确抓取路线；既有值保持不变。
 - `acquisition`
   - 最终正文或元数据的结构化抓取事实：`provider`、catalog `route`、`representation=metadata|html|xml|pdf`、`transport=api|browser|http`、`fallback_used`。
   - route 在 provider payload 产生处标记，representation/transport 由同一 runtime catalog 校验，fallback 由结构化 trace 派生。无法确认精确 route 时返回 `null`，acceptance provenance 为 `partial`，不会根据 URL、fetcher 名称或 `source` 猜测。
   - 例如 Wiley TDM PDF 保留 `source="wiley_browser"`，同时报告 `acquisition={provider:"wiley",route:"tdm_pdf",representation:"pdf",transport:"api",fallback_used:true}`。
-- `has_fulltext`
+- `quality.has_fulltext`
   - 最终抓取瀑布后的 verdict
-- `warnings`
+- `quality.warnings`
   - 降级、截断、资产部分失败等信息
-- `source_trail`
-  - 更细粒度的路由、probe、fallback、下载轨迹
-- `token_estimate_breakdown`
+- `trace`
+  - 结构化路由、probe、fallback、下载事件
+- `quality.token_estimate_breakdown`
   - `abstract`、`body`、`refs` 的 token 估算
 - `article.assets[*]`
   - 对下载资产保留 `render_state`、`anchor_key`、`download_tier`、`download_url`、`original_url`、`content_type`、`downloaded_bytes`、`width`、`height` 等诊断字段
-- `article.quality.semantic_losses`
+- `quality.semantic_losses`
   - 表格区分 `table_layout_degraded_count` 和 `table_semantic_loss_count`；前者表示源 span/列定义异常导致布局无法可靠验证，后者才表示语义内容丢失；合法合并单元格成功展开不计入二者
-- `article.quality.asset_failures`
+- `quality.asset_failures`
   - 对失败资产保留 `status`、`content_type`、`title_snippet`、`body_snippet` 与 `reason`
 
 ### Markdown 与语义 normalize
@@ -685,7 +649,7 @@ CLI 主输出、artifact 与命令组合的用户语义见 [`cli.md`](cli.md)；
 - 公式工具和离线包固定携带 MathJax 4.1.3、既有扩展、`bbm`、`textcomp` 和本地 bbm 字形。worker 按文档维护并清理宏；`quality.semantic_losses.formula_diagnostics` 记录原 TeX、最终 LaTeX、错误、后端和样式降级，复用 fallback 计数与 warning。LitRoot 与独立检查器使用 paper-fetch 唯一引擎源码的同步副本，不通过命令替换或删除括号修复源 TeX。
 - HTML references 会去除 publisher 链接 chrome，如 `Google Scholar`、`Crossref`、`Green Version`、相关链接和隐藏文本，并优先保留用户可见 citation body。
 - 默认 reference 组装规则是：fulltext provider 已经从 HTML / XML / 出版社 REST 显式提供非空 references 时，最终 `ArticleModel.references` 和 Markdown references 以这些全文/出版社 references 为准；metadata / Crossref references 只在 provider references 为空、失败或不可用时兜底，不允许追加未匹配的 metadata-only 条目。
-- Elsevier XML references 优先从结构化 bibliography 构建，保留编号、作者、题名、来源、页码、年份和 DOI；缺字段时保留原始 citation text 或显式 `[Reference text unavailable]` 占位。全文验收后只对空缺 DOI 执行上述补全，不用 Crossref 或网页列表替换 XML bibliography。
+- Elsevier XML references 优先从结构化 bibliography 构建，保留编号、作者、题名、来源、页码、年份和 DOI；缺字段时保留原始 citation text 或显式 `[Reference text unavailable]` 占位。全文验收后只对空缺 DOI 执行上述补全，保留 XML bibliography 的条目与顺序。
 
 ## 配置文件与环境变量入口
 
@@ -724,13 +688,13 @@ PAPER_FETCH_ENV_FILE=/path/to/.env
 #### `PAPER_FETCH_DOWNLOAD_DIR`
 
 - 覆盖默认下载目录。
-- CLI 与 MCP 都会优先使用它。
-- CLI 会在开始抓取前创建该目录；MCP `download_dir` 仍按 cache/artifact scope 使用。
+- cacheable_read/archive 或 --prefer-cache 使用它作为默认输出与缓存目录；temporary_read 仍使用独立系统临时目录。
+- 显式 --output-dir 优先，目录同时承接主输出与所选资产。
 
 #### `XDG_DATA_HOME`
 
 - 在未配置 `PAPER_FETCH_DOWNLOAD_DIR` 时，用来推导用户数据目录。
-- CLI / MCP 的用户数据下载目录会落在 `<XDG_DATA_HOME>/paper-fetch/downloads`。
+- CLI 缓存/归档流程的默认目录为 `<XDG_DATA_HOME>/paper-fetch/downloads`；temporary_read 默认使用独立系统临时目录。
 - 未设置时使用 `platformdirs` 提供的平台默认用户数据目录。
 - CLI 只有在用户数据下载目录创建失败时才回退仓库相对的 `live-downloads`。
 
@@ -755,6 +719,8 @@ PAPER_FETCH_ENV_FILE=/path/to/.env
 - 官方公式工具安装器和全平台离线包固定使用原生 texmath 0.13.3；复用 PATH 中的同版本程序时会复制到公式工具目录，不保留指向构建机或系统路径的符号链接。
 
 #### `MATHML_TO_LATEX_NODE_BIN`
+
+离线安装默认使用独立 Node.js 26.13.0（POSIX：`runtime/node/bin/node`；Windows：`runtime/node/node.exe`），与 `PLAYWRIGHT_NODEJS_PATH` 共用运行时；可显式覆盖。在线公式依赖安装要求 Node ≥22.12.0。
 
 - 指定 Node 可执行文件；默认是 `node`。
 - Windows 离线安装器会将它写为包内 `runtime/Lib/site-packages/playwright/driver/node.exe`，避免 Codex Desktop 的 WindowsApps/MSIX 内部 `node.exe` 被外部子进程调用时触发 `[WinError 5]`。
@@ -789,7 +755,7 @@ PAPER_FETCH_ENV_FILE=/path/to/.env
 
 - 覆盖运行时查找 Ghostscript/libvips 的目录。
 - 未配置时，运行时会依次考虑 repo-local `.image-tools`、用户数据目录下的 `image-tools`，再查找系统 `PATH`。
-- 离线安装器会把它写入 `offline.env` 和 MCP 环境，默认指向安装目录下的 `image-tools`；离线构建不会把构建机 PATH 上的 Ghostscript/libvips 符号链接固化进包内。
+- 离线安装器会把它写入 `offline.env` 和 CLI 环境，默认指向安装目录下的 `image-tools`；离线构建不会把构建机 PATH 上的 Ghostscript/libvips 符号链接固化进包内。
 - 运行时会按相关 env、搜索目录和候选文件指纹缓存候选列表与可用性探测；同一进程内多张 EPS/TIFF 图不会重复执行 Ghostscript/libvips `--version` 探测。
 
 #### `PAPER_FETCH_GHOSTSCRIPT_BIN`
@@ -870,7 +836,7 @@ IEEE direct landing/REST HTML/PDF/资产与 selected-browser recovery 路线当�
 - IEEE 原图恢复按 URL 匹配已就绪文章页的实际链接，提前监听原始图像响应；图片点击站内查看器，普通表格链接用原生新标签动作打开并在取回后关闭。同一文章文档一次建立全部原图链接索引，主框架导航或共享页导航代数变化后失效，目标缺失时重新读取；精确匹配完整 URL，继续在所属线程逐资产串行操作并保留文章页，入口失败记入 `recovery_attempts` 后继续既有恢复路径。
 - IEEE multimedia discovery 在同一 `RuntimeContext` 内按文章号和脱敏后的规范 URL memoize；重复 URL 或仅签名参数轮换不会重复请求，成功的 direct/browser discovery 可被后续资产阶段复用，签名原文不进入 memo key。
 - 页面自身的 REST 子请求保持正常放行；DOM-only 验证可以不消费 REST response body，但不能通过网络拦截制造不符合真实页面行为的失败。IEEE block-page 检测只扫描去除 `script/style/svg/noscript/template` 后的可见文本，因此内联脚本中的 `captcha` 不会覆盖已经就绪的真实 `#article`；可见 challenge/access 文案仍会被拒绝。
-- 原始 HTML 中的 `*.token.awswaf.com` / `awswaf` 或响应头 `x-amzn-waf-action` 会把持续存在的验证页精确分类为 `aws_waf_challenge`，同时在 diagnostics 保留 `challenge_provider=aws_waf` 与兼容字段 `legacy_reason_code=cloudflare_challenge`；对外 `status` 仍为 `challenge`。该分类基于等待结束后的页面证据，不会把已恢复为匹配文章 DOM 的初始 HTTP 202 误判成最终失败。
+- 原始 HTML 中的 `*.token.awswaf.com` / `awswaf` 或响应头 `x-amzn-waf-action` 会把持续存在的验证页精确分类为 `aws_waf_challenge`，同时在 diagnostics 保留 `challenge_provider=aws_waf`；对外 `status` 仍为 `challenge`。该分类基于等待结束后的页面证据，不会把已恢复为匹配文章 DOM 的初始 HTTP 202 误判成最终失败。
 - headless 与 headed 使用同一套选择和 readiness 规则；失败不会自动切换 headed，也不会自动发起登录或人工验证。
 
 <a id="wiley-science-pnas-browser-workflow"></a>
@@ -889,7 +855,7 @@ IEEE direct landing/REST HTML/PDF/资产与 selected-browser recovery 路线当�
 - 仅用于 `wiley` 的官方 TDM API PDF lane。
 - 未配置时，`wiley` 仍可在 selected-browser runtime 就绪时尝试 HTML 与 seeded-browser PDF/ePDF；已配置时，即使 browser runtime 不就绪，也可单独尝试 TDM PDF fallback。
 
-Wiley、AMS 等 provider 的显式 profile / storage-state 变量由[浏览器后端说明](browser-backends.md)维护。自动验证失败后可用 `paper-fetch auth <provider>` 保存合法会话；缺少 JSON 不阻止正常浏览器尝试。
+Wiley、AMS 等 provider 的显式 profile 变量由[浏览器后端说明](browser-backends.md)维护。自动验证失败后可用 `paper-fetch auth <provider>` 保存合法会话。
 
 #### Browser HTML readiness
 
@@ -901,7 +867,7 @@ Wiley、AMS 等 provider 的显式 profile / storage-state 变量由[浏览器�
 - Science 直接进入单次正常 HTML attempt。使用请求剩余预算等待引用并展开 bibliography 的可见引用控件，引用完整时立即返回；预算耗尽后仍缺正文引用目标时记录 `reference_targets_missing` 和缺失 ID，统一 acceptance 为降级，不能将前几条引用当作完整书目。 完成条件按实际引用目标 ID 及当前候选列表中非空、可抽取的引用文本判断，ID 先到、空节点或仅含链接工具的节点不算完成，也不按列表长度推断编号。每轮合并读取引用与控件状态，未变化的引用片段复用已有文本判定，已选候选不会因序列化丢失祖先而被二次筛选；diagnostics 保留节点数并追加可抽取数、空引用 ID、缺失目标和准备预算。
 - Royal Society 的 Silverchair `.widget-ArticleFulltext .article-body`、`.widget-ArticleFulltext`、`.article-body` 与 `.article-content` 用于正文 readiness 判定，正文出现后即可继续。
 - 快速 HTML attempt 已确认同篇正文付费墙时直接停止；其他 challenge/access-boundary 失败在保守重试随后耗尽共享 deadline 时，最终保留首个稳定 reason code，并把重试 timeout 与两轮 attempt 写入 diagnostics；不会用后续超时覆盖可执行的 `auth`/entitlement 结论。
-- browser HTML fast path 失败后的正常重试复用首轮内存 `BrowserContextSeed` 中与目标 provider 匹配的 cookies，不覆盖 Camoufox 指纹/User-Agent，也不提前提交未通过正文验收的 storage-state；诊断保留两轮状态、HTTP status、DOM readiness 和脱敏页面形态。
+- browser HTML fast path 失败后的正常重试复用首轮内存 `BrowserContextSeed` 中与目标 provider 匹配的 cookies，不覆盖 Camoufox 指纹/User-Agent，并复用原生 profile；诊断保留两轮状态、HTTP status、DOM readiness 和脱敏页面形态。
 - ACS 当前 readiness selector 是 `.article-body` 与 `.widget-ArticleFulltext`。HTTP 200、题名正确但无正文的页面仍为 `empty_article_shell`；相同 route/profile/storage/page SHA 的空壳立即停止重复尝试，仅候选或会话状态变化才允许重试。
 - 如果稳定正文 DOM 已出现，即使页面 shell 仍残留 Cloudflare / challenge 文案，也会继续进入 Markdown 抽取和 availability 判定；技术性 challenge 沿用恢复流程；确认正文付费墙后立即停止，隐藏正文不会触发 PDF 恢复。
 
@@ -921,7 +887,7 @@ Wiley、AMS 等 provider 的显式 profile / storage-state 变量由[浏览器�
 
 - `asset_profile=body` 只处理正文 figure；`_online` / `_lr` IOP CDN 图片会派生 `_hr` 候选，已渲染成 LaTeX 的公式不会再把 GIF fallback 当正文图。
 - `asset_profile=all` 使用有界两阶段流程：文章页只识别 `#supplDataLink` 或同 DOI `/article/{doi}/data[N]` 索引，不把索引 HTML 当附件；索引 URL 先规范化、脱敏并去重，再把同一个 `BrowserRuntimeConfig`、storage-state、文章浏览器 cookie 和 Referer 传给共享 browser file fetcher。当前 `RuntimeContext` 缓存索引解析结果与确定性失败，只从 `#supplementarydata` 中接受 `id=SM数字` 或 `id=supp数字` 的文件链接。生产路径配置缺失时返回逐资产结构化失败。Office 文档、压缩包、数据表、图片或视频都不受通用后缀白名单限制。
-- figure 的 Standard/High-resolution 操作链接、页脚 WeChat QR、索引页未编号链接不会进入 supplementary。索引被 challenge 阻断、父 DOI 不匹配、缺少明确 scope 或没有真实附件时，会写入 `article.quality.asset_failures`，因此资产验收不会误报 `complete`。
+- figure 的 Standard/High-resolution 操作链接、页脚 WeChat QR、索引页未编号链接不会进入 supplementary。索引被 challenge 阻断、父 DOI 不匹配、缺少明确 scope 或没有真实附件时，会写入 `quality.asset_failures`，因此资产验收不会误报 `complete`。
 - publisher 返回的 AWS 签名附件 URL 仅用于即时下载，不持久化；附件按 `source_ref + 脱敏 URL` 去重，最终资产和失败诊断会脱敏 `X-Amz-*`、`Signature`、`AWSAccessKeyId` 参数。独立 Radware/hCaptcha 页面仍 fail closed，HTML/PDF 成功 source 分别是 `iop_html` / `iop_pdf`。
 - 当前没有注册 IOP TDM XML/API route；provider status 只汇总实际可执行的 metadata、`iop_html`、`iop_pdf` 与 supplementary 能力，不会因不存在的占位 route 被降为 partial。
 
@@ -936,6 +902,15 @@ Wiley、AMS 等 provider 的显式 profile / storage-state 变量由[浏览器�
 - asset_profile: HTML 路线使用 browser-backed article-scoped body assets，并从 Silverchair `div.fig-section` 保留 figure caption；文章 HTML 中的 `DownloadImage.aspx`、原图 anchor 和高分辨率属性优先 direct 下载，`/view-large/figure/` 只在缺少直达原图时通过同一 runtime 的专用 page 串行发现，单页最多等待 2 秒并按 URL memoize，`m_*` preview 最后降级。`all` 额外保留 `/article-supplement/` supplementary 链接；PDF fallback 在 `body/all` 且允许 artifact 落盘时会保存 PDF 导出的正文图片。PDF 正文 Markdown 仍走共享转换，不做 provider-owned HTML/XML 级清洗。
 - Silverchair `DownloadImage.aspx` 内嵌原图只接受匹配当前 figure basename 的 Silverchair CDN URL；正文无匹配原图时保留查看器发现，失败后才用 preview。
 - status: 需要受管 browser runtime，不需要 provider credential；`citation_xml_url` 不作为 XML route 使用。
+
+<a id="rsc"></a>
+
+### Royal Society of Chemistry
+
+- DOI 和标题沿用现有解析器。旧版 `/en/content/articlehtml/`、`/articlelanding/` 和 `/articlepdf/` URL 直接从路径解析 DOI。新版 Silverchair 文章 URL 在 HTTP 取不到 DOI 时使用受管浏览器读取同站页面的 `citation_doi`。
+- 浏览器先打开官方文章页，必要时通过 DOI 跳转。Silverchair 正文段落、摘要、参考文献和补充材料分别从所属容器提取。
+- 文字摘要和图文摘要各呈现一次。正文表格保留合并单元格、结构图与表注。排版文字公式保留编号和上下标，行内及独立公式图随正文资产归档。Markdown 落盘时将成功下载的图件改写为本地链接。
+- HTML 不可用时，在浏览器中依次尝试同篇页面的 `citation_pdf_url`、Crossref 提供的 RSC 主 PDF 链接及从旧版文章路径得到的主 PDF URL。两条全文路线都失败时进入统一 `metadata_only`。确认同篇正文付费墙后立即停机，并保留已取得的摘要和元数据。
 
 <a id="annualreviews"></a>
 ### Annual Reviews
@@ -996,11 +971,7 @@ CLI 同一汇总入口为 `paper-fetch doctor`。真实页面预检与人工认�
 及落盘语义见 [CLI 诊断与登录态](cli.md#静态诊断真实预检与人工认证)。静态 `ready`
 只表示本地路线具备条件，不证明远端可访问或已授权。
 
-MCP 入参为 `provider_status(provider=None, group=None, detail="full")`，无参数时按
-runtime catalog 顺序返回全部 provider。`group` 支持 `all`、`official`、`browser`、
-`direct`、`metadata`；与 `provider` 同传时必须相容。`compact` 每项只包含
-`provider/status/reason_code/reason/suggested_action`，`full` 另含 checks、missing_env、
-notes、配置来源与本地能力。
+静态状态使用 `paper-fetch doctor`。
 
 结果显式带有 `diagnostic_scope="static_configuration_and_local_dependencies"`、
 `live_network_checked=false`、`remote_publisher_health="not_checked"`：
@@ -1028,3 +999,5 @@ notes、配置来源与本地能力。
 - `science` / `pnas` / `ams` / `mdpi` / `annualreviews` / `royalsocietypublishing` / `acs` / `iop` / `aip` / `tandf`
   - 这些 provider 以 `capabilities.browser_available=true`（由 provider routes 派生） 为准，统一检查 selected backend 的 `runtime_env`、Playwright 与对应 Python 包。
   - 本地 runtime 未就绪时，HTML 主路径、图片资产恢复和 seeded-browser PDF/ePDF fallback 会表现为 `not_configured` 或 `error`；远端 access gate、paywall 或 challenge 仍由实际抓取路线判定，不属于 `provider_status()` 的本地探测范围。
+
+PDF 成功取得字节时 diagnostics 记录 bytes_transport=http|browser_response|browser_download 和实际 final_url，未知为空。它表达实际字节来源；route 和 acquisition.transport 继续表达 catalog 路线。原始 provider diagnostics 贯通 envelope/cache 并由 CLI diagnostics 视图按需交付。

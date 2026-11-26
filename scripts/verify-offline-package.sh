@@ -414,14 +414,14 @@ verify_macos_node_runtime() {
   local version_output
   verify_macos_macho_dependencies \
     "$node" \
-    "Bundled Playwright Node" \
+    "Bundled Node" \
     "$BUNDLE_SOURCE_ROOT" \
     "$(dirname "$node")"
 
   version_output="$("$node" --version 2>&1)" \
-    || die "Bundled Playwright Node runtime failed to launch."
+    || die "Bundled Node runtime failed to launch."
   printf '%s\n' "$version_output" | grep -Eq '^v[0-9]+\.' \
-    || die "Bundled Playwright Node returned an unexpected version: $version_output"
+    || die "Bundled Node returned an unexpected version: $version_output"
 }
 
 verify_macos_native_bundle() {
@@ -434,11 +434,11 @@ verify_macos_native_bundle() {
   done
 
   texmath="$BUNDLE_SOURCE_ROOT/formula-tools/bin/texmath"
-  playwright_node="$BUNDLE_SOURCE_ROOT/runtime/site-packages/playwright/driver/node"
+  playwright_node="$BUNDLE_SOURCE_ROOT/runtime/node/bin/node"
   [ -x "$texmath" ] || die "macOS bundle is missing executable texmath."
-  [ -x "$playwright_node" ] || die "macOS bundle is missing executable Playwright Node."
+  [ -x "$playwright_node" ] || die "macOS bundle is missing executable Node."
 
-  log "Verifying native arm64 formula and Playwright binaries"
+  log "Verifying native arm64 formula and Node binaries"
   : > "$MACHO_VISITED_FILE"
   verify_macos_macho_dependencies \
     "$texmath" \
@@ -453,6 +453,7 @@ verify_macos_native_bundle() {
       "$BUNDLE_SOURCE_ROOT/formula-tools/bin"
   done < <(find "$BUNDLE_SOURCE_ROOT/formula-tools/lib" -type f -print0 2>/dev/null)
   verify_macos_node_runtime "$playwright_node"
+  verify_macos_node_runtime "$BUNDLE_SOURCE_ROOT/runtime/site-packages/playwright/driver/node"
 }
 
 check_macos_bundle_quarantine() {
@@ -552,6 +553,8 @@ if [ "$TARGET_PLATFORM" = "macos" ]; then
     || die "Quarantine rejection wrote the install directory."
   [ ! -d "$FAKE_HOME/.agents/skills/paper-fetch-skill" ] \
     || die "Quarantine rejection wrote a Codex skill."
+  [ ! -e "$FAKE_HOME/.local/bin/paper-fetch" ] && [ ! -L "$FAKE_HOME/.local/bin/paper-fetch" ] \
+    || die "Quarantine rejection wrote a user launcher."
   ! grep -F -q "# BEGIN paper-fetch offline managed" "$SHELL_STARTUP_EDIT_FILE" \
     || die "Quarantine rejection modified the Zsh startup target."
   ! grep -F -q "# BEGIN paper-fetch offline managed" "$USER_CONFIG_FILE" \
@@ -568,7 +571,7 @@ PATH="$GUARD_DIR:$PATH" "$INSTALLER_PATH" --non-interactive --skip-browser-prepa
   --skip-smoke \
   "$INSTALL_USER_CONFIG_FLAG"
 
-[ ! -e "$FAKE_HOME/.codex/skills/paper-fetch-skill" ] || die "Install left the legacy Codex skill."
+[ -e "$FAKE_HOME/.codex/skills/paper-fetch-skill" ] || die "Install touched an unrelated legacy skill path."
 mkdir -p "$FAKE_HOME/.codex/skills/paper-fetch-skill"
 printf '%s\n' legacy > "$FAKE_HOME/.codex/skills/paper-fetch-skill/SKILL.md"
 printf '%s\n' stale > "$FAKE_HOME/.agents/skills/paper-fetch-skill/stale.md"
@@ -593,7 +596,7 @@ PATH="$GUARD_DIR:$PATH" "$INSTALLER_PATH" --non-interactive --skip-browser-prepa
   --preset=headless \
   "$INSTALL_USER_CONFIG_FLAG"
 
-[ ! -e "$FAKE_HOME/.codex/skills/paper-fetch-skill" ] || die "Upgrade left the legacy Codex skill."
+[ -e "$FAKE_HOME/.codex/skills/paper-fetch-skill" ] || die "Upgrade touched an unrelated legacy skill path."
 [ ! -e "$FAKE_HOME/.agents/skills/paper-fetch-skill/stale.md" ] || die "Upgrade left stale skill content."
 log "Verifying installed runtime package layout"
 "$RUNTIME_PYTHON" -m paper_fetch.offline_setup --install-root "$INSTALL_ROOT" --non-interactive
@@ -615,7 +618,19 @@ if grep -E -q '^[[:space:]]*PAPER_FETCH_BROWSER_USER_AGENT=' "$INSTALL_ROOT/offl
   die "Offline install must not override the default Camoufox fingerprint user agent."
 fi
 
-log "Verifying user shell, skill, and MCP registration"
+log "Verifying user shell and skill integration"
+USER_LAUNCHER="$FAKE_HOME/.local/bin/paper-fetch"
+[ -f "$USER_LAUNCHER" ] && [ ! -L "$USER_LAUNCHER" ] && [ -x "$USER_LAUNCHER" ] \
+  || die "Installer did not create a regular executable user launcher."
+awk '
+  NR == 1 && $0 != "#!/usr/bin/env bash" { exit 1 }
+  NR == 2 && $0 != "# BEGIN paper-fetch offline managed" { exit 1 }
+  NR == 3 && $0 != "# paper-fetch-user-launcher-v1" { exit 1 }
+  NR == 4 && $0 !~ /^exec "\/.*\/bin\/paper-fetch" "\$@"$/ { exit 1 }
+  NR == 5 && $0 != "# END paper-fetch offline managed" { exit 1 }
+  END { if (NR != 5) exit 1 }
+' "$USER_LAUNCHER" || die "Installer generated an invalid user launcher."
+env PATH="/usr/bin:/bin" "$USER_LAUNCHER" --help >/dev/null
 [ ! -L "$SHELL_STARTUP_FILE" ] || [ "$TARGET_PLATFORM" = "macos" ] \
   || die "Unexpected shell startup symlink on non-macOS verifier."
 if [ "$TARGET_PLATFORM" = "macos" ]; then
@@ -630,46 +645,22 @@ grep -F -q "$INSTALL_ROOT/image-tools/bin" "$SHELL_STARTUP_FILE"
 [ -f "$FAKE_HOME/.agents/skills/paper-fetch-skill/SKILL.md" ] || die "Codex skill was not installed."
 [ -f "$FAKE_HOME/.claude/skills/paper-fetch-skill/SKILL.md" ] || die "Claude skill was not installed."
 [ -f "$FAKE_HOME/.gemini/antigravity-cli/skills/paper-fetch-skill/SKILL.md" ] || die "Antigravity skill was not installed."
-grep -F -q "codex mcp remove paper-fetch" "$FAKE_CLI_LOG"
-grep -F -q "codex mcp add" "$FAKE_CLI_LOG"
-grep -F -q "claude mcp remove -s user paper-fetch" "$FAKE_CLI_LOG"
-grep -F -q "claude mcp add -s user" "$FAKE_CLI_LOG"
-grep -F -q "PAPER_FETCH_ENV_FILE=$INSTALL_ROOT/offline.env" "$FAKE_CLI_LOG"
-grep -F -q "PAPER_FETCH_FORMULA_TOOLS_DIR=$INSTALL_ROOT/formula-tools" "$FAKE_CLI_LOG"
-grep -F -q "PAPER_FETCH_IMAGE_TOOLS_DIR=$INSTALL_ROOT/image-tools" "$FAKE_CLI_LOG"
-grep -F -q "MATHML_TO_LATEX_NODE_BIN=" "$FAKE_CLI_LOG"
-grep -F -q "PAPER_FETCH_BROWSER_HEADLESS=true" "$FAKE_CLI_LOG"
+[ ! -s "$FAKE_CLI_LOG" ] || die "CLI + Skill installation invoked a host registration command."
 if [ "$TARGET_PLATFORM" = "macos" ]; then
   grep -F -q 'USER_CONFIG_NOTE="keep"' "$USER_CONFIG_FILE"
   grep -F -q "# BEGIN paper-fetch offline managed" "$USER_CONFIG_FILE"
 fi
 
-"$RUNTIME_PYTHON" - "$FAKE_HOME/.gemini/antigravity-cli/mcp_config.json" "$INSTALL_ROOT" <<'PY'
+"$RUNTIME_PYTHON" - "$FAKE_HOME/.gemini/antigravity-cli/mcp_config.json" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 config_path = Path(sys.argv[1])
-install_root = Path(sys.argv[2])
 data = json.loads(config_path.read_text(encoding="utf-8"))
 servers = data["mcpServers"]
 assert "keep-server" in servers, servers
-entry = servers["paper-fetch"]
-assert entry["command"] == str(install_root / "runtime" / "paper-fetch-python"), entry
-assert entry["args"] == ["-X", "utf8", "-m", "paper_fetch.mcp.server"], entry
-env = entry["env"]
-expected = {
-    "PYTHONUTF8": "1",
-    "PYTHONIOENCODING": "utf-8",
-    "PAPER_FETCH_ENV_FILE": str(install_root / "offline.env"),
-    "PAPER_FETCH_DOWNLOAD_DIR": str(install_root / "downloads"),
-    "PAPER_FETCH_FORMULA_TOOLS_DIR": str(install_root / "formula-tools"),
-    "PAPER_FETCH_IMAGE_TOOLS_DIR": str(install_root / "image-tools"),
-    "MATHML_TO_LATEX_NODE_BIN": str(install_root / "runtime" / "site-packages" / "playwright" / "driver" / "node"),
-    "PAPER_FETCH_BROWSER_HEADLESS": "true",
-}
-for key, value in expected.items():
-    assert env.get(key) == value, (key, env)
+assert "paper-fetch" not in servers, servers
 PY
 
 if [ "$TARGET_PLATFORM" = "macos" ]; then
@@ -689,7 +680,7 @@ if [ "$TARGET_PLATFORM" = "macos" ]; then
       "$INSTALL_ROOT/offline.env" \
       "$INSTALL_ROOT/downloads" \
       "$INSTALL_ROOT/formula-tools" \
-      "$INSTALL_ROOT/runtime/site-packages/playwright/driver/node"
+      "$INSTALL_ROOT/runtime/node/bin/node"
   ) || die "Native Zsh activation did not preserve install-local runtime paths."
 fi
 
@@ -698,7 +689,7 @@ source "$INSTALL_ROOT/activate-offline.sh"
 [ ! -e "$ACTIVATE_SENTINEL" ] || die "activate-offline.sh executed shell code from offline.env."
 [ "${PYTHONUTF8:-}" = "1" ] || die "activate-offline.sh did not set PYTHONUTF8."
 [ "${PYTHONIOENCODING:-}" = "utf-8" ] || die "activate-offline.sh did not set PYTHONIOENCODING."
-[ "${MATHML_TO_LATEX_NODE_BIN:-}" = "$INSTALL_ROOT/runtime/site-packages/playwright/driver/node" ] || die "activate-offline.sh did not set bundled Node."
+[ "${MATHML_TO_LATEX_NODE_BIN:-}" = "$INSTALL_ROOT/runtime/node/bin/node" ] || die "activate-offline.sh did not set bundled Node."
 
 log "Verifying command entrypoints"
 paper-fetch --help >/dev/null
@@ -741,19 +732,14 @@ done
 
 log "Verifying browser runtime package entrypoint"
 "$RUNTIME_PYTHON" - <<'PY'
-import camoufox
 import playwright
 import pymupdf
-
-from paper_fetch.providers.browser_runtime.camoufox_manager import CamoufoxBrowserManager
-
-assert hasattr(camoufox, "Camoufox")
-assert CamoufoxBrowserManager is not None
+from paper_fetch.providers.browser_runtime.byparr_engine import verify_package_installation; verify_package_installation()
 PY
 
 log "Verifying provider_status payload entrypoint"
 "$RUNTIME_PYTHON" - <<'PY'
-from paper_fetch.mcp.fetch_tool import provider_status_payload
+from paper_fetch.diagnostics import provider_status_payload
 
 payload = provider_status_payload()
 assert "providers" in payload, payload
@@ -778,6 +764,8 @@ printf '%s\n' legacy > "$FAKE_HOME/.codex/skills/paper-fetch-skill/SKILL.md"
 log "Verifying user-level uninstall"
 : > "$FAKE_CLI_LOG"
 PATH="$GUARD_DIR:$PATH" "$INSTALL_ROOT/install-offline.sh" --install-dir "$INSTALL_ROOT" --uninstall
+[ ! -e "$USER_LAUNCHER" ] && [ ! -L "$USER_LAUNCHER" ] \
+  || die "Uninstall left the managed user launcher behind."
 [ -f "$SHELL_STARTUP_FILE" ] || die "Shell startup file was removed."
 if grep -F -q "# BEGIN paper-fetch offline managed" "$SHELL_STARTUP_FILE"; then
   die "Managed shell block was not removed from $SHELL_STARTUP_FILE."
@@ -792,11 +780,9 @@ if [ "$TARGET_PLATFORM" = "macos" ]; then
   fi
 fi
 [ ! -d "$FAKE_HOME/.agents/skills/paper-fetch-skill" ] || die "Codex skill was not removed."
-[ ! -e "$FAKE_HOME/.codex/skills/paper-fetch-skill" ] || die "Legacy Codex skill was not removed."
+[ -e "$FAKE_HOME/.codex/skills/paper-fetch-skill" ] || die "Uninstall touched an unrelated legacy skill path."
 [ ! -d "$FAKE_HOME/.claude/skills/paper-fetch-skill" ] || die "Claude skill was not removed."
 [ ! -d "$FAKE_HOME/.gemini/antigravity-cli/skills/paper-fetch-skill" ] || die "Antigravity skill was not removed."
-grep -F -q "codex mcp remove paper-fetch" "$FAKE_CLI_LOG"
-grep -F -q "claude mcp remove -s user paper-fetch" "$FAKE_CLI_LOG"
 "$RUNTIME_PYTHON" - "$FAKE_HOME/.gemini/antigravity-cli/mcp_config.json" <<'PY'
 import json
 import sys

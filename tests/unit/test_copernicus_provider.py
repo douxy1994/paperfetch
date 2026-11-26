@@ -1,19 +1,23 @@
 from __future__ import annotations
-from unittest import mock
+
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
 from paper_fetch.http import DEFAULT_FULLTEXT_TIMEOUT_SECONDS, RequestFailure
-from paper_fetch.providers.base import ProviderFailure
-from paper_fetch.providers.copernicus import CopernicusClient
+from paper_fetch.providers import _pdf_common
 from paper_fetch.providers._article_markdown_copernicus import parse_copernicus_xml
 from paper_fetch.providers._article_markdown_jats import parse_jats_xml
+from paper_fetch.providers.base import ProviderFailure
+from paper_fetch.providers.copernicus import CopernicusClient
+from paper_fetch.tracing import trace_event
 from tests.support._paper_fetch_support import (
     RecordingTransport,
     fulltext_pdf_bytes,
     http_response,
 )
-
+from tests.support.trace import trace_facts
 
 DOI = "10.5194/acp-24-1-2024"
 LANDING_URL = "https://acp.copernicus.org/articles/24/1/2024/"
@@ -155,7 +159,10 @@ class CopernicusProviderTests(unittest.TestCase):
         self.assertEqual(raw_payload.content.route_kind, "xml")
         self.assertEqual(article.source, "copernicus_xml")
         self.assertEqual(article.quality.content_kind, "fulltext")
-        self.assertIn("fulltext:copernicus_xml_ok", article.quality.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_xml", "ok")),
+            trace_facts(article.trace),
+        )
         self.assertTrue(article.metadata.authors)
         self.assertTrue(article.references)
         self.assertTrue([asset for asset in article.assets if asset.kind == "figure"])
@@ -192,7 +199,7 @@ class CopernicusProviderTests(unittest.TestCase):
             DOI, {"doi": DOI, "landing_page_url": LANDING_URL}
         )
 
-        self.assertEqual(raw_payload.source_url, linked_xml_url)
+        self.assertEqual(raw_payload.content.source_url, linked_xml_url)
         self.assertEqual(raw_payload.content.route_kind, "xml")
 
     def test_xml_response_relative_url_is_normalized_for_relative_assets(self) -> None:
@@ -217,7 +224,7 @@ class CopernicusProviderTests(unittest.TestCase):
         article = client.to_article_model({"doi": DOI}, raw_payload)
         figure_assets = [asset for asset in article.assets if asset.kind == "figure"]
 
-        self.assertEqual(raw_payload.source_url, XML_URL)
+        self.assertEqual(raw_payload.content.source_url, XML_URL)
         self.assertTrue(figure_assets)
         self.assertEqual(
             figure_assets[0].original_url,
@@ -272,10 +279,6 @@ class CopernicusProviderTests(unittest.TestCase):
             [(call["method"], call["url"]) for call in transport.calls],
         )
 
-    @mock.patch(
-        "paper_fetch.providers._pdf_common._render_default_pdf_markdown",
-        new=lambda *a, **k: "Mock converter output. " * 120,
-    )
     def test_xml_failure_skips_landing_html_and_falls_back_to_pdf(self) -> None:
         html_body = (
             "<article><h1>Copernicus XML Test Article</h1>"
@@ -296,17 +299,52 @@ class CopernicusProviderTests(unittest.TestCase):
             }
         )
         client = CopernicusClient(transport, {})
+        request = transport.request
+        clock_ns = 0
+        markdown = "Mock converter output. " * 120
 
-        raw_payload = client.fetch_raw_fulltext(
-            DOI, {"doi": DOI, "landing_page_url": LANDING_URL}
-        )
+        def timed_request(method, url, **kwargs):
+            nonlocal clock_ns
+            clock_ns += 18_000_000 if url == PDF_URL else 500_000_000
+            return request(method, url, **kwargs)
+
+        def convert(*args, **kwargs):
+            nonlocal clock_ns
+            clock_ns += 40_000_000
+            return markdown
+
+        with (
+            mock.patch.object(transport, "request", timed_request),
+            mock.patch.object(_pdf_common.time, "perf_counter_ns", lambda: clock_ns),
+            mock.patch.object(_pdf_common, "_render_default_pdf_markdown", convert),
+            mock.patch.object(
+                _pdf_common, "_pdf_markdown_render_cache", return_value=None
+            ),
+        ):
+            raw_payload = client.fetch_raw_fulltext(
+                DOI, {"doi": DOI, "landing_page_url": LANDING_URL}
+            )
         article = client.to_article_model({"doi": DOI}, raw_payload)
 
         self.assertEqual(raw_payload.content.route_kind, "pdf_fallback")
+        self.assertEqual(raw_payload.content.markdown_text, markdown)
+        self.assertEqual(
+            raw_payload.content.diagnostics["pdf_fallback"],
+            {
+                "candidates": [PDF_URL],
+                "download_ms": 18.0,
+                "conversion_ms": 40.0,
+                "pdf_markdown_cache": {"status": "disabled"},
+            },
+        )
         self.assertEqual(article.source, "copernicus_pdf")
-        self.assertIn("fulltext:copernicus_xml_fail", article.quality.source_trail)
         self.assertIn(
-            "fulltext:copernicus_pdf_fallback_ok", article.quality.source_trail
+            trace_facts(trace_event("fulltext", "copernicus_xml", "fail")),
+            trace_facts(article.trace),
+        )
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_pdf_fallback", "ok")),
+            trace_facts(article.trace),
         )
 
     @mock.patch(
@@ -439,8 +477,14 @@ class CopernicusProviderTests(unittest.TestCase):
                 for warning in raw_payload.warnings
             )
         )
-        self.assertIn("fulltext:copernicus_landing_fail", article.quality.source_trail)
-        self.assertIn("fulltext:copernicus_xml_ok", article.quality.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_landing", "fail")),
+            trace_facts(article.trace),
+        )
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_xml", "ok")),
+            trace_facts(article.trace),
+        )
         self.assertIn(
             ("GET", XML_URL),
             [(call["method"], call["url"]) for call in transport.calls],
@@ -471,10 +515,17 @@ class CopernicusProviderTests(unittest.TestCase):
         article = client.to_article_model({"doi": DOI}, raw_payload)
 
         self.assertEqual(raw_payload.content.route_kind, "pdf_fallback")
-        self.assertIn("fulltext:copernicus_landing_fail", article.quality.source_trail)
-        self.assertIn("fulltext:copernicus_xml_fail", article.quality.source_trail)
         self.assertIn(
-            "fulltext:copernicus_pdf_fallback_ok", article.quality.source_trail
+            trace_facts(trace_event("fulltext", "copernicus_landing", "fail")),
+            trace_facts(article.trace),
+        )
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_xml", "fail")),
+            trace_facts(article.trace),
+        )
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_pdf_fallback", "ok")),
+            trace_facts(article.trace),
         )
         self.assertIn(
             ("GET", PDF_URL),
@@ -506,8 +557,14 @@ class CopernicusProviderTests(unittest.TestCase):
         self.assertIn(
             "Copernicus PDF fallback was not usable", raised.exception.warnings[-1]
         )
-        self.assertIn("fulltext:copernicus_xml_fail", raised.exception.source_trail)
-        self.assertIn("fulltext:copernicus_pdf_fail", raised.exception.source_trail)
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_xml", "fail")),
+            trace_facts(raised.exception.trace),
+        )
+        self.assertIn(
+            trace_facts(trace_event("fulltext", "copernicus_pdf", "fail")),
+            trace_facts(raised.exception.trace),
+        )
 
     @mock.patch(
         "paper_fetch.providers._pdf_common._render_default_pdf_markdown",
@@ -539,8 +596,15 @@ class CopernicusProviderTests(unittest.TestCase):
         self.assertTrue(result.artifacts.text_only)
         self.assertFalse(result.artifacts.allow_related_assets)
         self.assertIn(
-            "download:copernicus_assets_skipped_text_only",
-            [event.marker() for event in result.artifacts.skip_trace],
+            trace_facts(
+                trace_event("download", "copernicus_assets_skipped_text_only", "info")
+            ),
+            trace_facts(
+                [
+                    trace_event(event.stage, event.component, event.outcome)
+                    for event in result.artifacts.skip_trace
+                ]
+            ),
         )
 
     @mock.patch(
@@ -569,7 +633,7 @@ class CopernicusProviderTests(unittest.TestCase):
         )
 
         self.assertEqual(raw_payload.content.route_kind, "pdf_fallback")
-        self.assertEqual(raw_payload.source_url, PDF_URL)
+        self.assertEqual(raw_payload.content.source_url, PDF_URL)
         self.assertIn(
             ("GET", PDF_URL),
             [(call["method"], call["url"]) for call in transport.calls],

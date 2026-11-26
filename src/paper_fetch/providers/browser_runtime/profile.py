@@ -3,24 +3,23 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import importlib
 import json
-import errno
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock, Timeout as FileLockTimeout
+from filelock import FileLock
+from filelock import Timeout as FileLockTimeout
 
+from ...http import RequestCancelledError
+from ...http.transport import request_cancel_check
 from .byparr_manager import ByparrManager
-from .paths import (
-    _atomic_write_json,
-    _filtered_storage_state_mapping,
-    storage_state_path,
-)
+from .paths import _atomic_write_json, default_provider_user_data_dir
 from .types import BrowserRuntimeConfig, BrowserRuntimeFailure
 
 METADATA_FILENAME = "paper-fetch-profile.json"
@@ -30,12 +29,8 @@ PROFILE_LOCK_FILENAME = ".paper-fetch-profile.lock"
 def profile_path(config: BrowserRuntimeConfig) -> Path:
     path = config.profile_dir or config.user_data_dir
     if path is None:
-        from .paths import default_provider_user_data_dir
-
-        path = default_provider_user_data_dir(
-            os.environ, provider=config.provider, backend=config.backend
-        )
-    return Path(path).expanduser().resolve()
+        path = default_provider_user_data_dir(os.environ, provider=config.provider)
+    return Path(os.path.normcase(str(Path(path).expanduser().resolve())))
 
 
 def _metadata(path: Path) -> dict[str, Any]:
@@ -107,7 +102,6 @@ def trusted_profile_digest(
     provider: str,
     *,
     locked: bool = False,
-    explicit_state_path: Path | None = None,
 ) -> str | None:
     """Read only an idle, unchanged profile summary, or our own locked profile."""
     path = path.expanduser().resolve()
@@ -122,14 +116,6 @@ def trusted_profile_digest(
         data = _metadata(path)
         if data.get("provider") != provider or not data.get("state_sha256"):
             return None
-        if explicit_state_path is not None:
-            explicit = explicit_state_path.expanduser().resolve()
-            imported = data.get("migrations", {}).get(str(explicit))
-            if (
-                explicit.is_file()
-                and hashlib.sha256(explicit.read_bytes()).hexdigest() != imported
-            ):
-                return None
         if not locked and data.get("native_stamp") != _native_stamp(path):
             return None
         return str(data["state_sha256"])
@@ -153,13 +139,13 @@ class PublisherProfileManager:
         self.lock = FileLock(str(self.path / PROFILE_LOCK_FILENAME), thread_local=False)
         self.manager: ByparrManager | None = None
         self.context: Any = None
+        self.execution_started_at: float | None = None
         self.metadata: dict[str, Any] = {}
         self.diagnostics: dict[str, Any] = {
             "path": str(self.path),
             "provider": config.provider,
             "native_profile_loaded": False,
             "context_reused": False,
-            "json_imported": False,
         }
 
     def _assert_owner(self) -> None:
@@ -170,38 +156,54 @@ class PublisherProfileManager:
 
     def _acquire(self) -> None:
         self.path.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + self.config.timeout_ms / 1000
-        while True:
-            if self.runtime_context is not None:
-                self.runtime_context.raise_if_cancelled()
-                remaining = self.runtime_context.remaining_seconds(
-                    self.config.timeout_ms / 1000
-                )
-            else:
-                remaining = self.config.timeout_ms / 1000
-            if min(remaining, deadline - time.monotonic()) <= 0:
-                raise BrowserRuntimeFailure(
-                    "browser_profile_lock_timeout",
-                    f"Timed out waiting for publisher profile: {self.path}",
-                )
-            try:
-                self.lock.acquire(timeout=0)
-                return
-            except FileLockTimeout:
-                time.sleep(min(0.05, remaining, max(0, deadline - time.monotonic())))
+        from ...workflow.execution_slots import profile_wait
+
+        started = time.monotonic()
+        if self.runtime_context is not None:
+            self.runtime_context.report_progress(
+                "stage", stage="waiting_profile", profile=str(self.path)
+            )
+        with profile_wait(
+            self.runtime_context.raise_if_cancelled
+            if self.runtime_context is not None
+            else None
+        ):
+            while True:
+                if self.runtime_context is not None:
+                    self.runtime_context.raise_if_cancelled()
+                else:
+                    cancelled = request_cancel_check.get()
+                    if cancelled is not None and cancelled():
+                        raise RequestCancelledError(
+                            "Request cancelled while waiting for profile."
+                        )
+                try:
+                    self.lock.acquire(timeout=0)
+                    break
+                except FileLockTimeout:
+                    time.sleep(0.05)
+        waited = time.monotonic() - started
+        self.diagnostics["profile_queue_seconds"] = waited
+        self.execution_started_at = time.monotonic()
+        if self.runtime_context is not None:
+            if self.runtime_context.browser_deadline_monotonic is not None:
+                self.runtime_context.browser_deadline_monotonic += waited
+            self.runtime_context.start_browser_budget(self.config.timeout_ms / 1000)
+            self.runtime_context.report_progress(
+                "stage",
+                stage="executing_browser",
+                profile=str(self.path),
+                queue_seconds=waited,
+            )
 
     def new_context(self) -> Any:
         self._assert_owner()
         if self.context is not None:
-            self.diagnostics.update(
-                context_reused=True, native_profile_loaded=False, json_imported=False
-            )
-            self.diagnostics.pop("json_import_path", None)
-            self.diagnostics.pop("json_import_sha256", None)
+            self.diagnostics.update(context_reused=True, native_profile_loaded=False)
             self.refresh()
             return self.context
-        self._acquire()
         try:
+            self._acquire()
             if self.runtime_context is not None:
                 self.runtime_context.raise_if_cancelled()
             self.metadata = _metadata(self.path)
@@ -240,8 +242,6 @@ class PublisherProfileManager:
             try:
                 self.context = self.manager.new_context()
             except Exception as exc:
-                from ...http import RequestCancelledError
-
                 if isinstance(exc, (BrowserRuntimeFailure, RequestCancelledError)):
                     raise
                 raise BrowserRuntimeFailure(
@@ -254,84 +254,12 @@ class PublisherProfileManager:
                     },
                 ) from exc
             self.diagnostics["native_profile_loaded"] = True
-            self._import_legacy(bool(native_exists))
             self.metadata["native_initialized"] = True
             self.refresh()
             return self.context
         except BaseException:
             self.close()
             raise
-
-    def _import_legacy(self, native_exists: bool) -> None:
-        path = storage_state_path(self.config)
-        if path is None or not path.is_file():
-            return
-        explicit = self.config.storage_state_path is not None
-        if native_exists and not explicit:
-            return
-        try:
-            payload_bytes = path.read_bytes()
-        except OSError as exc:
-            raise BrowserRuntimeFailure(
-                "browser_profile_json_import_failed",
-                f"Cannot read legacy JSON {path}: {exc}",
-                details={"stage": "json_import", "profile_dir": str(self.path)},
-            ) from exc
-        digest = hashlib.sha256(payload_bytes).hexdigest()
-        key = str(path.expanduser().resolve())
-        migrations = self.metadata.setdefault("migrations", {})
-        if migrations.get(key) == digest:
-            return
-        from ...provider_catalog import provider_domains
-
-        domains = provider_domains(self.config.provider)
-        try:
-            payload = _filtered_storage_state_mapping(
-                json.loads(payload_bytes),
-                url=f"https://{domains[0]}/" if domains else "",
-                provider=self.config.provider,
-            )
-        except (ValueError, TypeError, AttributeError) as exc:
-            raise BrowserRuntimeFailure(
-                "browser_profile_json_import_failed",
-                f"Cannot import legacy JSON {path}: {exc}",
-                details={"stage": "json_import", "profile_dir": str(self.path)},
-            ) from exc
-        if payload is None:
-            raise BrowserRuntimeFailure(
-                "browser_profile_json_import_failed",
-                f"Cannot import publisher JSON: {path}",
-            )
-        try:
-            cookies = payload.get("cookies") or []
-            if cookies:
-                self.context.add_cookies(cookies)
-            for origin in payload.get("origins") or []:
-                page = self.context.new_page()
-                try:
-                    from .navigation import navigate_page
-
-                    navigate_page(
-                        page,
-                        origin["origin"],
-                        wait_until="domcontentloaded",
-                        timeout_ms=self.config.timeout_ms,
-                    )
-                    page.evaluate(
-                        "items => { for (const item of items) localStorage.setItem(item.name, item.value); }",
-                        origin.get("localStorage") or [],
-                    )
-                finally:
-                    page.close()
-        except Exception as exc:
-            raise BrowserRuntimeFailure(
-                "browser_profile_json_import_failed",
-                f"Legacy JSON import failed for {self.path}: {exc}",
-            ) from exc
-        migrations[key] = digest
-        self.diagnostics.update(
-            json_imported=True, json_import_path=key, json_import_sha256=digest
-        )
 
     def refresh(self) -> str | None:
         self._assert_owner()
@@ -378,23 +306,10 @@ class PublisherProfileManager:
             self.runtime_context.record_browser_state_capability_use(
                 provider=self.config.provider,
                 backend="byparr",
-                storage_state_path=self.path,
+                profile_dir=self.path,
                 content_sha256=digest,
             )
         return digest
-
-    def note_json_export(self, path: Path) -> None:
-        """Our own explicit export must not be re-imported as an external change."""
-        self._assert_owner()
-        if self.config.storage_state_path is None:
-            return
-        canonical = path.expanduser().resolve()
-        if canonical != self.config.storage_state_path.expanduser().resolve():
-            return
-        self.metadata.setdefault("migrations", {})[str(canonical)] = hashlib.sha256(
-            canonical.read_bytes()
-        ).hexdigest()
-        _atomic_write_json(self.path / METADATA_FILENAME, self.metadata)
 
     def close(self) -> None:
         self._assert_owner()
@@ -407,6 +322,21 @@ class PublisherProfileManager:
                 self.metadata["native_stamp"] = _native_stamp(self.path)
                 _atomic_write_json(self.path / METADATA_FILENAME, self.metadata)
         finally:
-            self.manager = None
-            self.context = None
-            self.lock.release()
+            try:
+                if self.execution_started_at is not None:
+                    elapsed = time.monotonic() - self.execution_started_at
+                    self.diagnostics["browser_execution_seconds"] = elapsed
+                    if self.runtime_context is not None:
+                        self.runtime_context.report_progress(
+                            "stage",
+                            stage="browser_finished",
+                            execution_seconds=elapsed,
+                            queue_seconds=self.diagnostics.get(
+                                "profile_queue_seconds", 0
+                            ),
+                        )
+                    self.execution_started_at = None
+            finally:
+                self.manager = None
+                self.context = None
+                self.lock.release()

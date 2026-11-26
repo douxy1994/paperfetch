@@ -1,24 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import replace
 
 import pytest
 
-from paper_fetch.extraction.html import provider_rules as provider_rules_module
 from paper_fetch.extraction.html.provider_rules import (
     GENERIC_HTML_RULES,
-    ProviderHtmlRules,
-    _reset_provider_html_rules_cache,
     cleanup_policy_for_profile,
     provider_html_rules,
     require_provider_html_rules,
 )
-
-
-@pytest.fixture(autouse=True)
-def _reset_provider_rule_caches() -> None:
-    _reset_provider_html_rules_cache()
-    yield
-    _reset_provider_html_rules_cache()
+from paper_fetch.providers._definitions import (
+    PROVIDER_DEFINITIONS,
+    validate_provider_definitions,
+)
 
 
 def test_provider_html_rules_generic_returns_generic_rules() -> None:
@@ -50,18 +45,8 @@ def test_require_provider_html_rules_resolves_aliases_and_rejects_unknown() -> N
         require_provider_html_rules("missing-provider")
 
 
-def test_provider_html_rules_rejects_alias_conflicts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first = ProviderHtmlRules(name="first", aliases=("shared",))
-    second = ProviderHtmlRules(name="second", aliases=("shared",))
-
-    monkeypatch.setattr(
-        provider_rules_module,
-        "_build_provider_html_rules",
-        lambda: {"first": first, "second": second},
-    )
-    _reset_provider_html_rules_cache()
-
-    with pytest.raises(ValueError, match="provider lookup key conflict.*shared"):
-        provider_html_rules("first")
+def test_provider_html_rules_rejects_alias_conflicts() -> None:
+    first = replace(PROVIDER_DEFINITIONS["wiley"], rules_aliases=("shared",))
+    second = replace(PROVIDER_DEFINITIONS["science"], rules_aliases=("shared",))
+    with pytest.raises(ValueError, match="alias/profile conflict.*shared"):
+        validate_provider_definitions((first, second))

@@ -1,8 +1,8 @@
 """Object-scoped assertions against original publisher content."""
 
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass
-import re
 
 from tests.support.canonical_content import (
     comparable_cell,
@@ -49,6 +49,35 @@ def row_matches(actual, expected, cells):
 def assert_source_tables(
     tables, markdown, subtests=None, *, prose_runs=None, provider=None
 ):
+    if provider == "rsc":
+        from bs4 import BeautifulSoup
+
+        from tests.support.canonical_content import text_key
+
+        def rows(table):
+            return [
+                (
+                    row.parent.name,
+                    [
+                        (
+                            cell.name,
+                            cell.get("rowspan"),
+                            cell.get("colspan"),
+                            text_key(cell.get_text()),
+                            [
+                                (n.name, text_key(n.get_text()))
+                                for n in cell.select("sup, sub, br")
+                            ],
+                        )
+                        for cell in row.find_all(["th", "td"], recursive=False)
+                    ],
+                )
+                for row in table.select("tr")
+            ]
+
+        rendered = BeautifulSoup(markdown, "lxml").select("table")
+        assert [rows(table) for table in tables] == [rows(table) for table in rendered]
+        return
     groups = rendered_tables(markdown)
     # MDPI captures main tables in a trailing gallery, after appendix tables.
     # The public renderer restores main tables before the appendix.
@@ -72,6 +101,45 @@ def assert_source_tables(
     checked = 0
     for table_index, table in enumerate(tables, 1):
         grid = source_table_grid(table)
+        if (
+            provider == "copernicus"
+            and grid
+            and len(grid[0][1]) > 1
+            and len({id(c) for c in grid[0][1]}) == 1
+        ):
+            # A full-width CALS title introduces a field group. Check each
+            # column independently, including the percentages of shared spanners.
+            starts = [
+                i
+                for i, (_, cells) in enumerate(grid)
+                if len({id(c) for c in cells}) == 1
+            ]
+            for begin, limit in zip(starts, [*starts[1:], len(grid)], strict=True):
+                title = comparable_cell(cell_text(grid[begin][1][0]))
+                group = groups[next_group]
+                before = groups[next_group - 1].end if next_group else 0
+                assert title in comparable_cell(markdown[before : group.start])
+                fields = grid[begin + 1][1]
+                headers = [comparable_cell(cell_text(c)) if c else "" for c in fields]
+                data = begin + 2
+                if len({id(c) for c in fields}) < len(fields):
+                    leaves = grid[data][1]
+                    headers = [
+                        a + "/" + comparable_cell(cell_text(b))
+                        if b and cell_text(b).strip()
+                        else a
+                        for a, b in zip(headers, leaves, strict=True)
+                    ]
+                    data += 1
+                assert group.rows[0] == headers
+                expected = [
+                    [comparable_cell(cell_text(c)) if c else "" for c in cells]
+                    for _, cells in grid[data:limit]
+                ]
+                assert group.rows[2:] == expected
+                checked += limit - begin
+                next_group += 1
+            continue
         if provider == "science":
             # Source rowspans bind one model's statistics to wrapped covariates.
             # Keep an independent logical-row expectation from those source cells.
@@ -225,13 +293,38 @@ def assert_source_tables(
                             text,
                         )
                     if len(cells) > 1 and not all(c is cells[0] for c in cells):
+                        column_expected = list(expected)
+                        if provider == "acs" and row.find_parent("thead"):
+                            lifted = {}
+                            for col, cell in enumerate(cells):
+                                if (
+                                    cell is not None
+                                    and int(cell.get("colspan") or 1) > 1
+                                    and "=" in cell_text(cell)
+                                ):
+                                    lifted[id(cell)] = expected[col]
+                                    column_expected[col] = ""
+                            # Model spanners are standalone group prefixes,
+                            # while the following short header row still checks
+                            # every source column. Data row checks stay exact.
+                            prefix = markdown[start : owned[0].start]
+                            prefix_lines = [
+                                comparable_cell(line) for line in prefix.splitlines()
+                            ]
+                            for text in lifted.values():
+                                assert prefix_lines.count(text) == 1, (
+                                    table_index,
+                                    "group model",
+                                    text,
+                                )
                         assert any(
-                            len(actual) >= len(expected)
+                            len(actual) >= len(column_expected)
                             and all(
-                                text in actual[col] for col, text in enumerate(expected)
+                                text in actual[col]
+                                for col, text in enumerate(column_expected)
                             )
                             for actual in rows
-                        ), (table_index, "header columns", expected)
+                        ), (table_index, "header columns", column_expected)
                 elif len(cells) == 1:
                     assert expected[0] in comparable_markdown, (
                         table_index,
@@ -355,9 +448,9 @@ def image_matches_source(url, asset, original, provider):
 
 def assert_figure_bindings(fixture, soup, article, markdown):
     from tests.support.canonical_content import (
-        source_figures,
-        source_figure_markup,
         source_caption_runs,
+        source_figure_markup,
+        source_figures,
         source_prose_blocks,
     )
     from tests.support.scientific_content import scientific_text_key
@@ -522,6 +615,7 @@ def assert_figure_bindings(fixture, soup, article, markdown):
 def source_object_neighbors(node, prose_runs):
     """Nearest retained paragraph text on either side of a DOM object."""
     from bs4 import Tag
+
     from tests.support.scientific_content import scientific_text_key
 
     retained = set(prose_runs)
@@ -655,8 +749,9 @@ def svg_content_signature(node):
 
 def assert_svg_content(expected_signature, body):
     """Require complete vector geometry and foreignObject/MathML source contents."""
-    from bs4 import BeautifulSoup
     from xml.etree import ElementTree as ET
+
+    from bs4 import BeautifulSoup
 
     root = ET.fromstring(body)
     assert root.tag == "{http://www.w3.org/2000/svg}svg", "wrong vector representation"

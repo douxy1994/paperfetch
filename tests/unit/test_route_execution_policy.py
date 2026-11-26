@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
+import paper_fetch.provider_catalog as provider_catalog_module
+from paper_fetch.asset_budget import AssetBudget
+from paper_fetch.extraction.html.assets import (
+    FIGURE_KIND,
+    AssetDownloadOptions,
+    download_assets,
+)
 from paper_fetch.http import (
     HttpRequestPolicy,
     HttpStreamOptions,
@@ -16,23 +23,19 @@ from paper_fetch.http import (
     RequestCancelledError,
 )
 from paper_fetch.http.provider_policy import provider_request_policy
-import paper_fetch.provider_catalog as provider_catalog_module
-from paper_fetch.asset_budget import AssetBudget
-from paper_fetch.extraction.html.assets import (
-    FIGURE_KIND,
-    AssetDownloadOptions,
-    download_assets,
-)
 from paper_fetch.provider_catalog import (
     compile_route_execution_policy,
     effective_route_asset_scope,
 )
-from paper_fetch.providers import _playwright_browser
-from paper_fetch.providers import _pdf_fallback
-from paper_fetch.providers import _arxiv_assets
+from paper_fetch.providers import _arxiv_assets, _pdf_fallback
+from paper_fetch.providers.browser_runtime import html_fetcher
+from paper_fetch.providers.browser_runtime.types import (
+    BrowserRuntimeConfig,
+    BrowserRuntimeFailure,
+)
 from paper_fetch.providers.oxfordacademic import OxfordAcademicClient
 from paper_fetch.providers.plos import PlosClient, _fetch_plos_redirected_response
-from paper_fetch.providers.browser_runtime.types import BrowserRuntimeConfig
+from tests.support.transport import configure_stream_transport
 
 
 class _FakeClock:
@@ -263,7 +266,7 @@ def test_browser_runtime_caps_deadline_from_compiled_route_policy(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        _playwright_browser,
+        html_fetcher,
         "compile_route_execution_policy_for_kind",
         lambda *_args, **_kwargs: SimpleNamespace(
             timeout_seconds=7,
@@ -271,7 +274,7 @@ def test_browser_runtime_caps_deadline_from_compiled_route_policy(
         ),
     )
     monkeypatch.setattr(
-        _playwright_browser,
+        html_fetcher,
         "open_browser_context",
         mock.Mock(side_effect=RuntimeError("controlled context failure")),
     )
@@ -284,8 +287,8 @@ def test_browser_runtime_caps_deadline_from_compiled_route_policy(
         timeout_ms=120_000,
     )
 
-    with pytest.raises(_playwright_browser.PlaywrightBrowserFailure) as captured:
-        _playwright_browser.fetch_html_with_playwright(
+    with pytest.raises(BrowserRuntimeFailure) as captured:
+        html_fetcher.fetch_browser_html(
             ["https://www.annualreviews.org/doi/10.1146/example"],
             publisher="annualreviews",
             config=config,
@@ -324,6 +327,7 @@ def test_pdf_strategy_uses_compiled_timeout_without_catalog_host_authorization()
 def test_pdf_direct_provider_compiles_non_authorizing_route_policy() -> None:
     candidate = "https://iopscience.iop.org/article.pdf"
     transport = mock.Mock()
+    configure_stream_transport(transport)
     transport.request.return_value = {
         "status_code": 200,
         "headers": {"content-type": "application/pdf"},
@@ -351,7 +355,7 @@ def test_pdf_direct_provider_compiles_non_authorizing_route_policy() -> None:
     assert result.pdf_bytes == expected.pdf_bytes
     policy = transport.request.call_args.kwargs["request_policy"]
     compiled = compile_route_execution_policy("iop", "browser_pdf")
-    assert policy.timeout_seconds == compiled.timeout_seconds
+    assert policy.timeout_seconds == 90
     assert policy.allowed_hosts is None
     assert policy.transient_retries == compiled.transient_retries
 
@@ -385,6 +389,7 @@ def test_pdf_browser_route_context_binds_timeout_and_provider_without_catalog_ho
 
 def test_oxford_pdf_request_consumes_exact_compiled_policy() -> None:
     transport = mock.Mock()
+    configure_stream_transport(transport)
     candidate = "https://academic.oup.com/doi/pdf/10.1093/example"
     transport.request.return_value = {
         "status_code": 200,
@@ -406,6 +411,7 @@ def test_oxford_pdf_request_consumes_exact_compiled_policy() -> None:
 
 def test_oxford_html_request_consumes_exact_compiled_policy() -> None:
     transport = mock.Mock()
+    configure_stream_transport(transport)
     client = OxfordAcademicClient(transport, {})
     doi = "10.1093/example"
     candidate = client.html_candidates(doi, {"doi": doi})[0]
@@ -428,6 +434,7 @@ def test_oxford_html_request_consumes_exact_compiled_policy() -> None:
 
 def test_plos_asset_redirect_request_consumes_exact_compiled_policy() -> None:
     transport = mock.Mock()
+    configure_stream_transport(transport)
     candidate = "https://journals.plos.org/plosone/article/file?id=info:doi/x"
     transport.request.return_value = {
         "status_code": 200,
@@ -455,6 +462,7 @@ def test_plos_asset_redirect_request_consumes_exact_compiled_policy() -> None:
 def test_plos_doi_resolver_consumes_xml_route_hosts_and_retries() -> None:
     doi = "10.1371/journal.pnew.0000001"
     transport = mock.Mock()
+    configure_stream_transport(transport)
     transport.request.return_value = {
         "status_code": 200,
         "headers": {"content-type": "text/html"},
@@ -476,7 +484,7 @@ def test_plos_doi_resolver_consumes_xml_route_hosts_and_retries() -> None:
 
 def test_arxiv_source_stream_consumes_compiled_route_policy(tmp_path) -> None:
     transport = mock.Mock()
-    transport._streaming_ready = True
+    configure_stream_transport(transport)
     source_url = "https://arxiv.org/e-print/2401.00001"
     destination = tmp_path / "source.part"
     budget = AssetBudget(
@@ -533,6 +541,7 @@ def test_compiled_asset_scope_selects_unset_profile_and_catalog_mutation_stops_w
         {**original_catalog, "plos": replace(plos, routes=mutated_routes)},
     )
     transport = mock.Mock()
+    configure_stream_transport(transport)
 
     assert (
         effective_route_asset_scope(None, provider_name="plos", route_name="assets")

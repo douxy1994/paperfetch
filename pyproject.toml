@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paper-fetch-skill"
-version = "7.4.2"
+version = "8.2.0"
 description = "AI-friendly paper fetch tooling"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,7 +16,7 @@ authors = [
 maintainers = [
   { name = "Jifei Huang" },
 ]
-keywords = ["papers", "markdown", "doi", "mcp", "research"]
+keywords = ["papers", "markdown", "doi", "cli", "research"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
@@ -36,7 +36,6 @@ dependencies = [
   "filelock>=3.20,<5",
   "imagesize>=1.4,<3",
   "idutils>=1.5,<2",
-  "mcp>=2,<3",
   "platformdirs>=4,<5",
   "python-dotenv>=1.2,<2",
   "rapidfuzz>=3,<4",
@@ -54,27 +53,33 @@ Changelog = "https://github.com/Dictation354/paper-fetch-skill/blob/main/CHANGEL
 
 [project.optional-dependencies]
 browser = [
-  "camoufox==0.5.9",
+  "httpx>=0.28,<1",
+  "camoufox==0.5.9; (sys_platform != 'linux' and sys_platform != 'win32') or (platform_machine != 'x86_64' and platform_machine != 'AMD64' and platform_machine != 'amd64')",
   "lxml>=6,<7",
-  "playwright>=1.58,<1.63",
-  "invisible-playwright==0.47.1",
-  "trafilatura>=2.0,<2.3",
+  "playwright>=1.58,<1.63; (sys_platform != 'linux' and sys_platform != 'win32') or (platform_machine != 'x86_64' and platform_machine != 'AMD64' and platform_machine != 'amd64')",
+  "playwright>=1.58,<2; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'amd64')",
+  "invisible-playwright==0.58.0; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'amd64')",
+  "invisible-core==68.80.0; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'amd64')",
+  "trafilatura>=2.4,<3",
 ]
 pdf = [
   "PyMuPDF>=2,<3",
   "pymupdf4llm>=2,<3",
 ]
 full = [
-  "camoufox==0.5.9",
+  "httpx>=0.28,<1",
+  "camoufox==0.5.9; (sys_platform != 'linux' and sys_platform != 'win32') or (platform_machine != 'x86_64' and platform_machine != 'AMD64' and platform_machine != 'amd64')",
   "lxml>=6,<7",
-  "playwright>=1.58,<1.63",
-  "invisible-playwright==0.47.1",
+  "playwright>=1.58,<1.63; (sys_platform != 'linux' and sys_platform != 'win32') or (platform_machine != 'x86_64' and platform_machine != 'AMD64' and platform_machine != 'amd64')",
+  "playwright>=1.58,<2; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'amd64')",
+  "invisible-playwright==0.58.0; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'amd64')",
+  "invisible-core==68.80.0; (sys_platform == 'linux' or sys_platform == 'win32') and (platform_machine == 'x86_64' or platform_machine == 'AMD64' or platform_machine == 'amd64')",
   "PyMuPDF>=2,<3",
   "pymupdf4llm>=2,<3",
-  "trafilatura>=2.0,<2.3",
+  "trafilatura>=2.4,<3",
 ]
 dev = [
-  "cyclonedx-bom>=7,<9",
+  "cyclonedx-bom>=7,<10",
   "jsonschema>=4,<5",
   "markdown-it-py>=3,<5",
   "packaging>=24,<27",
@@ -88,7 +93,6 @@ dev = [
 
 [project.scripts]
 paper-fetch = "paper_fetch.cli:main"
-paper-fetch-mcp = "paper_fetch.mcp.server:main"
 paper-fetch-install-formula-tools = "paper_fetch.formula.install:main"
 paper-fetch-install-image-tools = "paper_fetch.image_tools.install:main"
 
@@ -119,32 +123,8 @@ target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "TID251", "UP", "RUF022", "SIM105", "B"]
-# B008: default_mcp_deps() in argument defaults is an intentional dependency-injection
-# seam (overridden in tests), not the mutable-default footgun the rule targets.
+select = ["E4", "E7", "E9", "F", "I", "UP", "RUF022", "SIM105", "B"]
 ignore = ["B008"]
-
-[tool.ruff.lint.flake8-tidy-imports.banned-api]
-"paper_fetch.providers._article_markdown".msg = "Removed compatibility module; import the canonical provider or extraction owner instead."
-"paper_fetch.providers._ams_html".msg = "Removed compatibility module; import the matching canonical AMS owner (_ams_dom, _ams_markdown, _ams_assets, _ams_authors, or _ams_references) instead."
-"paper_fetch.providers._html_access_signals".msg = "Removed compatibility module; import paper_fetch.extraction.html.signals or paper_fetch.quality owners instead."
-"paper_fetch.providers._html_availability".msg = "Removed compatibility module; import paper_fetch.quality.html_availability instead."
-"paper_fetch.providers._html_citations".msg = "Removed compatibility module; import paper_fetch.markdown.citations or provider reference owners instead."
-"paper_fetch.providers._html_semantics".msg = "Removed compatibility module; import paper_fetch.extraction.html.semantics instead."
-"paper_fetch.providers._html_tables".msg = "Removed compatibility module; import paper_fetch.extraction.html.tables instead."
-"paper_fetch.providers._html_text".msg = "Removed compatibility module; import paper_fetch.extraction.html shared/runtime owners instead."
-"paper_fetch.providers._language_filter".msg = "Removed compatibility module; import paper_fetch.extraction.html.language instead."
-"paper_fetch.providers._mdpi_html".msg = "Removed compatibility module; import the matching canonical MDPI owner (_mdpi_dom, _mdpi_markdown, _mdpi_assets, _mdpi_authors, or _mdpi_references) instead."
-"paper_fetch.providers._springer_references".msg = "Removed compatibility module; import paper_fetch.providers._html_references instead."
-"paper_fetch.providers._atypon_browser_workflow".msg = "Removed compatibility module; import paper_fetch.providers.browser_workflow instead."
-"paper_fetch.providers._atypon_browser_workflow_html".msg = "Removed compatibility module; import paper_fetch.providers.browser_workflow.html_extraction instead."
-"paper_fetch.providers.html_assets".msg = "Removed compatibility module; import paper_fetch.extraction.html.assets instead."
-"paper_fetch.providers.pnas_html".msg = "Removed compatibility module; import paper_fetch.providers._pnas_html instead."
-"paper_fetch.providers.science_html".msg = "Removed compatibility module; import paper_fetch.providers._science_html instead."
-"paper_fetch.providers.springer_html".msg = "Removed compatibility module; import the matching canonical Springer owner (_springer_dom, _springer_markdown, _springer_assets, _springer_authors, or _html_references) instead."
-"paper_fetch.providers.wiley_html".msg = "Removed compatibility module; import paper_fetch.providers._wiley_html instead."
-"paper_fetch.extraction.html._assets".msg = "Removed compatibility module; import paper_fetch.extraction.html.assets instead."
-"paper_fetch.resolve.crossref".msg = "Removed compatibility module; import paper_fetch.metadata.crossref instead."
 
 [tool.mypy]
 python_version = "3.11"
@@ -154,12 +134,6 @@ check_untyped_defs = true
 ignore_missing_imports = true
 no_site_packages = true
 warn_unused_ignores = true
-
-[tool.ruff.lint.mccabe]
-max-complexity = 25
-
-[tool.ruff.lint.pylint]
-max-args = 10
 
 [tool.pytest.ini_options]
 addopts = "-n auto --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,localhost,::1"

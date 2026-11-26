@@ -1,16 +1,18 @@
 """Rebuild only the derived Elsevier outputs from the saved source captures.
 
-PYTHONPATH=src:. uv run python scripts/refresh_elsevier_baselines.py
+PYTHONPATH=src:. .venv/bin/python scripts/refresh_elsevier_baselines.py
 Original sources, assets, acquisition facts and historical api-fetch files remain
 unchanged. Existing final HTML articles retain their asset request and options.
 """
 
-from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+from paper_fetch.tracing import fulltext_event
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / "tests/fixtures/golden_criteria"
@@ -21,14 +23,15 @@ def write_json(path, value):
 
 
 def refresh_xml(sample):
-    from paper_fetch.formula.convert import formula_runtime_env
-    from tests.support.formula_runtime import captured_formula_environment
     from tests.golden_corpus import (
         build_article_from_fixture,
-        golden_corpus_fixture_for_doi,
         expected_summary_from_article,
+        golden_corpus_fixture_for_doi,
     )
+    from tests.support.formula_runtime import captured_formula_environment
     from tests.support.replay import persisted_fixture_markdown
+
+    from paper_fetch.formula.convert import formula_runtime_env
 
     fixture = golden_corpus_fixture_for_doi(sample["doi"])
     with formula_runtime_env(captured_formula_environment()):
@@ -44,14 +47,15 @@ def refresh_xml(sample):
 
 
 def refresh_html(path):
-    from paper_fetch.formula.convert import formula_runtime_env
     from tests.support.formula_runtime import captured_formula_environment
+
+    from paper_fetch.formula.convert import formula_runtime_env
+    from paper_fetch.models import FetchEnvelope
+    from paper_fetch.models.schema import coerce_acquisition_provenance
     from paper_fetch.providers import _elsevier_html
     from paper_fetch.providers._payloads import build_provider_payload
     from paper_fetch.providers.elsevier import ElsevierClient
-    from paper_fetch.models import FetchEnvelope
     from paper_fetch.workflow.acceptance import evaluate_fetch_acceptance
-    from paper_fetch.models.schema import coerce_acquisition_provenance
 
     path = Path(path)
     source = path.with_name("original.html")
@@ -59,12 +63,9 @@ def refresh_html(path):
     provenance = json.loads(provenance_path.read_text())
     article_path = path.with_name("article.json")
     old = json.loads(article_path.read_text()) if article_path.exists() else None
-    doi = (
-        old["doi"]
-        if old
-        else provenance.get("doi") or source.parents[2].name.replace("_", "/", 1)
-    )
-    metadata = dict(old["metadata"]) if old else {"doi": doi}
+    # Archived article metadata preserves the original request, including an
+    # absent DOI. The page supplies its independently observed citation DOI.
+    metadata = dict(old["metadata"]) if old else {"doi": provenance.get("doi")}
     url = provenance["final_url"]
     with formula_runtime_env(captured_formula_environment()):
         markdown, extraction = _elsevier_html.extract_markdown(
@@ -83,7 +84,7 @@ def refresh_html(path):
                 merged_metadata=metadata,
                 diagnostics={"extraction": extraction},
                 warnings=old["quality"]["warnings"],
-                trace_markers=old["quality"]["source_trail"],
+                trace_events=[fulltext_event("elsevier", "ok", route="html")],
             )
             # These thirteen captures requested no assets; do not discover or
             # download new assets while refreshing derived text.
@@ -99,19 +100,19 @@ def refresh_html(path):
             )
             path.with_name("article.md").write_text(final)
             envelope = FetchEnvelope(
-                doi=doi,
+                doi=article.doi,
                 source=article.source,
                 article=article,
                 markdown=final,
-                has_fulltext=article.quality.has_fulltext,
                 quality=article.quality,
+                trace=article.trace,
                 acquisition=article.acquisition,
             )
             old_acceptance = json.loads(path.with_name("acceptance.json").read_text())
             acceptance = evaluate_fetch_acceptance(
                 envelope,
                 asset_profile=profile,
-                expected_doi=doi,
+                expected_doi=provenance["doi"],
                 requested_outputs=old_acceptance["output"]["requested"],
             ).model_dump(mode="json")
             write_json(path.with_name("acceptance.json"), acceptance)

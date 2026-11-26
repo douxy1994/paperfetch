@@ -1,10 +1,174 @@
 # Changelog
 
+> Historical record: MCP interfaces and registration instructions in versions 7.6.3 and earlier describe those versions. Version 7.7.0 uses CLI + Skill and cleans up owned legacy registrations.
+
 All notable public changes to `paper-fetch-skill` are documented in this file.
 
 ## Unreleased
 
 <!-- SCAFFOLD: changelog-unreleased -->
+
+## 8.2.0 - 2026-11-26
+
+- Improve HTML and XML conversion to Markdown. Align data columns when multilevel headers and body cells span columns in different directions. Match article images to local files by exact source first and retain the original link when the match is ambiguous. Advance the extraction revision to 15.
+- Preserve unheaded body text that starts immediately after the abstract in official arXiv HTML, and extract keywords, PACS classifications and author notes.
+- After accepting Elsevier XML full text, use Crossref for up to 15 seconds to fill missing reference DOIs. Distinguish empty results from service failures and retain matched DOIs and the original citation order.
+- With `asset_profile=all`, preserve Elsevier XML supplementary appendix headings, introductions and attachment descriptions. Link to downloaded attachments when available.
+- Upgrade the HTML extractor trafilatura to 2.4.0 to preserve inline math and table anchors.
+
+## 8.1.2 - 2026-11-25
+
+- Add batch DOI lookup with `lookup --query-file`. With `--include-legacy`, recover historical full text from v8 and v2 sidecars, older manifests and Markdown with managed frontmatter. Historical results retain their unverified status.
+- Record Markdown positions for formula, figure and table images. Filter `fetch-assets --kind` by any of these types and include source line numbers in compact receipts when available.
+- Resolve PubMed and PubMed Central links through NCBI, and exclude browser challenge titles from article identity matching. Report provider, stage, HTTP status, error category and retryability for failed `check` probes.
+- Apply request deadlines across HTTP header and body reads, and record elapsed time for full-text attempts. Bound Elsevier XML reference DOI completion, retain matches found before the deadline and use stronger journal citation evidence. Advance the extraction revision to 14.
+- Add a managed `~/.local/bin/paper-fetch` launcher for Linux and macOS offline installations. Both offline CLI entry points load the external environment file selected by `--reuse-env-file` by default, including in a shell that has not activated the installation.
+
+## 8.1.1 - 2026-11-23
+
+- Save a per-input `receipt.json` for successful, failed and cancelled fetches, including when stdout carries the article via `--output -`. Text progress shows the receipt directory and browser queue and execution timings.
+- Let `paper-fetch lookup` search multiple output directories for verified full text. The optional `--include-legacy` fallback can recover full text from older v2 sidecars and marks it as historically unverified.
+- Record one-based Markdown line and column positions for Wiley formula image assets, so readers can retrieve the assets for a selected passage.
+- Report PDF download and conversion times and the Markdown cache status for Wiley TDM and Copernicus direct PDF fetches.
+
+## 8.1.0 - 2026-11-22
+
+- Add Royal Society of Chemistry journal support for `10.1039/` DOIs and both generations of article URLs. Fetch official HTML with a browser PDF fallback, and support saved sign-in via `paper-fetch auth rsc`.
+- Extract RSC article text, graphical abstracts, references and supplementary files. Preserve merged table cells, chemical structure images and numbered formulas. Advance the extraction revision to 13 so new requests use the current extraction rules.
+- Upgrade the Linux and Windows x86-64 browser runtime to InvisiblePlaywright 0.58.0 and invisible-core 68.80.0. Use the upstream POSIX launcher and preserve PDF downloads opened in a new tab.
+- Refresh locked Python, Byparr and formula-tool dependencies. Keep trafilatura at 2.2.0 and Playwright at 1.62.0 with Camoufox and 1.65.2 on Linux and Windows x86-64.
+
+## 8.0.0 - 2026-11-19
+
+The stable release provides offline installers for Linux x86_64 and macOS 15+ on Apple Silicon (CPython 3.11–3.14), and Windows x86_64 (CPython 3.14). The four macOS installers were added to the v8.0.0 release from the original tagged commit.
+
+### CLI, contracts and caching
+
+- Split `paper_fetch.cli` into a structured subpackage backed by typed command models and explicit output plans across `fetch`, `lookup`, `resolve`, `check`, `fetch-assets`, `auth`, `browser-preflight`, `doctor` and `update`.
+- Add `paper-fetch lookup --doi DOI --output-dir DIR` to recover verified, untruncated full-text receipts from retained results, and write 1-based Markdown heading ranges to `sections.json` (`section_index_path` on `paper-fetch/receipt`). Keep `asset_profile=none` by default for paper presets so only `--target supplementary` downloads attachments unless requested.
+- Advance `FetchAcceptanceReport` and `ManifestRecord` to schema v3 (`manifest-record-v3.schema.json`). Drop `minimum_reader_schema_version`, `fetch.completed`, nested table/formula facets, flat `body_*` counters, `total`, and `remote_links_preserved` from acceptance reports. Store body counts under `asset.body_assets` and semantic losses under `content.semantic_losses`. Advance `paper-fetch/receipt` to schema v2 with a compact identity and asset summary. `fetch-assets --manifest` requires a v3 manifest. Remove the ten mirrored top-level fields (`query`, `identity`, `doi`, `source`, `acquisition`, `fallback_codes`, `warning_codes`, `failure_codes`, `semantic_losses`, `asset_summary`) from `ManifestRecord` in favor of `record.request` and `record.acceptance`, while preserving top-level convenience fields on `paper-fetch/receipt`.
+- Advance `FetchCache` sidecars to v8 (`<doi>.<request_fingerprint>.fetch-envelope.json`). Remove `.paper-fetch-cache.json` / `.paper-fetch-mcp-cache.json` index files, cache-inspection helpers and un-fingerprinted dual writes; resolve exact fingerprint hits first and scan same-DOI superset variants through a lightweight header gate before deserialization and scoped asset checks.
+
+### Browser runtime, transport and installation
+
+- Consolidate `_playwright_browser` and `runtime_browser` into `providers.browser_runtime` (`html_fetcher`, `readiness`, `telemetry` and `sessions`) and flatten browser backends to `ByparrBackend`. Remove unused backend selection layers, legacy `RuntimeContext` `_camoufox_*` forwarding properties and the `PAPER_FETCH_WILEY_PROFILE_DIR` environment alias.
+- Modularize HTTP rate gating (`RequestRateGate` for per-host concurrency, `Retry-After` cooldowns and QPS pacing) and two-stage HTML asset downloads (`download`, `state`, `streaming`, `recovery`, `conversion`). Record `duration_ms` trace timings for resolution, Crossref metadata and Springer HTML stages.
+- Remove `legacy_cleanup` and installer cleanup of pre-7.6.3 MCP registrations and Codex config blocks across Unix, macOS and Windows scripts. Trim `docs/macos-adaptation-contract.toml` to core support, safety and native evidence invariants, enable Ruff `I` (isort) import sorting, and align the Skill and architecture docs with the v3/v8 contracts.
+
+## 7.7.2 - 2026-11-18
+
+- Add `paper-fetch fetch-assets --compact` for a single-line, versioned receipt with per-image results and absolute file paths. Save captions and download diagnostics in a separate redacted details file. The default invocation continues to return detailed JSON.
+- Reuse existing paper bodies and downloaded images across Skill sessions. When images are missing, select them from the existing index and retrieve them in one call using the original manifest.
+
+## 7.7.1 - 2026-11-17
+
+- Resolve modern AMS article URLs directly to their `10.1175/` DOI without requesting the landing page, including volume/issue and AOP HTML/PDF paths. Reuse the same identity for batch deduplication and cache lookup before the existing authentication and acquisition flow.
+- Require a saved, native-reopen-verified AMS authentication profile before body, supplementary or selected-image network acquisition. Interactive CLI fetches authenticate before continuing, coordinate by actual profile across batches/processes and keep prompts on stderr; noninteractive/Python calls report `auth_required`. Reuse compatible caches and local files.
+- Download supplementary files by default in all three fetch presets, honoring explicit download restrictions. Extend schema-v1 receipts with `target_satisfied`, a redacted `error` projection and asset acceptance reason codes; retain lifecycle status and existing exit rules.
+- Document receipt/manifest-based library indexing, internal reading snapshots, targeted formula-image reading and installed-runtime PDF readers.
+
+## 7.7.0 - 2026-11-16
+
+### CLI and Skill delivery
+
+- Remove the MCP server, protocol dependencies, console entrypoint, content handles, pagination/navigation and inline media forwarding. Move reusable cache, file verification and acceptance projections into protocol-independent modules.
+- Make `fetch` default to `temporary_read`: retain complete Markdown, a per-paper manifest, diagnostics and an image index in an independent temporary directory, and return a compact versioned JSON receipt with identity, acceptance, provenance and absolute paths. Do not download body images or use persistent cache by default; explicit output, format and asset options take precedence. Use `--output -` for explicit body stdout export.
+- Persist each batch item's manifest atomically and emit its receipt immediately; retain input-order final JSONL, DOI deduplication and readable completed results after cancellation. Return exit code 0 for acquired full text, including degraded full text, 1 for abstract-only, metadata-only or failed acquisition, and 2 for invalid arguments.
+- Add single/batch `resolve` and `check` commands; `check` only probes availability. Support `fetch-assets --manifest` for selected image downloads using existing paper identity and indexes without fetching the article again. Integrate compatible cache reuse into fetch, read legacy indexes without modifying them and use a generic index name for new writes.
+
+### Browser coordination and installation migration
+
+- Support Camoufox 159.0-beta.42 on macOS: when no system proxy is enabled, pass an explicit direct connection to both the owned browser and GPU probe before Juggler starts, avoiding empty-PAC startup timeouts while retaining configured system proxies and browser updates.
+- Queue browser work by the normalized actual profile directory across threads and CLI processes. Make waiting cancellable without a queue timeout, let waiters yield batch execution capacity and keep HTTP/API routes and publisher rate limits independent.
+- Start the browser budget after profile admission and share the remaining budget across context reuse, retries and browser fallbacks. Exclude profile-switch queue time, record queue/execution stages and timings, and retain owner-thread context cleanup for fetching, images, authentication and preflight.
+- Remove MCP registration and wrapper generation from Unix/macOS/Windows installers, offline builds and distribution checks. On install, upgrade and uninstall, clean up registrations and wrappers positively identified as belonging to this tool, including custom service names; preserve unrelated services, native login state, papers and caches. Keep Skill `--check` read-only.
+- Rewrite the Skill around existing user files/results, CLI receipts, local search and segmented reading, then selected image retrieval when needed. Base continuation and reporting on the evidence actually delivered and read. Migrate reusable cache, identity, acceptance and batch tests out of protocol-only coverage; update platform contracts and verification workflows.
+
+## 7.6.3 - 2026-11-15
+
+### Targeted image retrieval and reading
+
+- Add MCP `fetch_assets` and CLI `fetch-assets` to retrieve selected article images by asset ID, recognized URL, or formula-image group. Reuse provider discovery, download validation and authenticated browser recovery without refetching the full article or converting PDFs.
+- Retain image indexes and per-file acquisition results with content handles; reuse downloaded files and preserve body snapshots, offsets and original acceptance. Return bounded inline images or local paths, with explicit delivery reasons and temporary-file ownership. Update the Skill to hand required formulas and figure panels to the host reader.
+
+### Platform browser dependencies and installation
+
+- Remove Camoufox from Windows/Linux x64 browser/full installations. Use InvisiblePlaywright 0.49.1, invisible-core 61.62.0 and Playwright `>=1.58,<2` (locked to 1.65.2); retain Camoufox 0.5.9 with Playwright `>=1.58,<1.63` (locked to 1.62.0) on macOS and existing ARM fallback paths. Keep Linux arm64 online-only.
+- Check packages, versions, status and preparation against the selected engine. Invisible paths do not import or prepare Camoufox browsers or fingerprint models; preserve Byparr sessions, native authentication profiles, cookie synchronization, HTTP requests and cleanup.
+- Verify the target engine in installer smoke checks and offline builds. Record actual package and Playwright versions under `components.invisible` or `components.camoufox`, including Invisible's core version, and derive dependency evidence and SBOMs from the installed package set. Update platform contracts and move Camoufox package-dependent tests to native integration coverage.
+- Refresh compatible locks for idutils, isbnlib2, jsonpointer, onnxruntime, Ruff and soupsieve, preserving Python/platform compatibility branches and existing strict pins. Declare Byparr's shared httpx dependency explicitly.
+
+## 7.6.2 - 2026-11-14
+
+### MCP delivery and content navigation
+
+- Advance MCP output to v4 and fetch-envelope sidecars to v7. Keep acquisition once at the result level and derive single/batch fallback, warning and failure codes from unified acceptance. Preserve manifest/acceptance v2 and cache-index v3; reject older sidecars without migration.
+- Return compact supplementary and failure summaries with complete materials, source URLs, per-file failures, acceptance and provider diagnostics retained in paged diagnostics snapshots. Failed fetches receive diagnostics handles, and batch aliases share snapshots. Return public argument-validation failures as structured `validation_error` results while retaining strict input schemas.
+- Add read-only `navigate_content` for heading/section ranges and case-insensitive literal search in retained Markdown. Return original Unicode code-point offsets for `read_content` without refetching or rewriting text.
+
+### CLI, installation and diagnostics
+
+- Add CLI `temporary_read` and `archive` presets that fill omitted options while preserving explicit output, asset and rendering choices. Show execution state, acceptance, content scope and output paths in text terminal events; retain the existing JSONL protocol.
+- Share the runtime provider catalog between MCP and `doctor --catalog [--json]`, including supplementary target capabilities, running version, interpreter and installation source. Suggest canonical provider IDs only when catalog evidence is unique.
+- Isolate PDF converter imports and calls in subprocesses using the current interpreter, keeping converter logs out of business stdout and passing Markdown unchanged through a separate result channel. Retain the parent conversion cache and record actual PDF byte transport and final URL in diagnostics.
+- Use nonempty `CODEX_HOME` consistently for direct Codex registration and removal on Unix/Windows, retaining host defaults otherwise. Preserve authentication provider, manual/profile-reopen stage, actual window mode and raw challenge reason.
+
+### Metadata, identity and reading guidance
+
+- Replace the public `published` field with `publication_dates=[{kind,value,source}]` throughout providers, merging, codecs, candidates, rendering and file naming. Preserve actual upstream date types and multiple values; exclude `created` from publication-year matching. This replaces the old field without a compatibility alias.
+- Match requested authors one-to-one using full-name, initial and surname evidence, reject explicit name conflicts, and retain existing confidence/margin thresholds. Preserve upstream article types, relationships and update-to DOIs without replacing identities or fetching related papers automatically.
+- Streamline the Skill's fetch/pagination/acceptance entrypoint, CLI wrapper discovery and batch-archive examples. Remove fixed repeated hash checks and obsolete bounded-response requirements; add attachment/DOCX and selected-figure handoff to host readers.
+
+## 7.6.1 - 2026-11-14
+
+- Add independent Oxford Academic supplementary retrieval through `target=supplementary` in Python, CLI and single/batch MCP entrypoints. Reuse Oxford attachment discovery, signed-link deduplication and downloads without requiring readable body content; retain identity checks and per-file failure reporting.
+- Shorten shared MCP instructions and tool descriptions by 42%, retaining essential tool guidance, side effects and content-reading rules without changing parameters, schemas or results.
+
+## 7.6.0 - 2026-11-13
+
+### Native fetch presets and paged MCP content
+
+- Add shared `temporary_read` (default), `cacheable_read` and `archive` presets to single-paper and batch fetching. Presets expand before explicit options, including nested strategy settings and `false` values. Default to complete text, all references and metadata fallback, without body assets; explicit body/all assets enable downloads unless overridden. Archive supplementary attachments with a material index.
+- Deliver fetched text through `content_ref` and `read_content`, including after saving Markdown. Support Unicode pagination, reusable batch-alias handles, idle expiry and bounded storage. Return `preset`, `effective_options` and verified file snapshots; require an explicit or configured cache/output scope. Business payloads use only `structuredContent`, with requested images returned as separate media.
+- Remove `content_delivery` and inline fetched-body responses, plus batch-fetch `detail`, `content_max_chars` and snippet statistics. Batch JSONL remains an explicit `batch_results` option.
+
+### Canonical models and interface changes
+
+- Keep quality, acquisition and structured trace once in a full fetch envelope; its article contains content fields, while standalone articles retain their complete quality and provenance. Access envelope quality through `quality`; remove `source_trail`, marker conversions, old payload projections, raw-only provider adapters and non-streaming transport compatibility.
+- Advance MCP output to v3, fetch-envelope sidecars to v6 and cache indexes to v3. Reject old cache versions without migrating or deleting them; preserve acceptance/manifest v2 and historical acquisition evidence. Remove obsolete compatibility imports, constructors and wrappers. PDF converter output remains unchanged.
+
+### Native browser profiles and installation
+
+- Fix provider browser backends to Byparr, using the selected platform engine. Authentication, preflight and fetching share native profiles under `publisher-browser-profiles/<provider>/`, with explicit directory overrides and credential scopes bound to the actual profile and trusted digest.
+- Remove JSON browser-state modes, import/export settings and backend-selection aliases. Use the boolean `--prepare-browsers` entrypoint for the platform engine and Byparr. Installers and uninstallers manage current skill paths only; update the Skill, tool contracts, deployment guidance and macOS adaptation gates.
+- Correct the Windows upgrade gate for the pinned 7.4.2 uninstaller's ownership of legacy skill paths; verify current-path ownership on fresh installation, same-version upgrade and uninstall.
+
+## 7.5.1 - 2026-11-12
+
+### Provider runtime and asset downloads
+
+- Separate static provider definitions from lazy runtime loading, and give browser sessions, provider asset policies, and result assembly explicit owners. Preserve raw-provider adaptation, unified acceptance, and asset reservation commit/rollback behavior.
+- Schedule IOP HTTP asset downloads within the existing budget while keeping browser recovery on the caller thread. Improve IEEE asset and supplementary-download recovery and supplementary click handling for Annual Reviews and MDPI.
+
+### HTML content extraction
+
+- Preserve ACS split-table segments and grouped headers, JATS code paragraphs, nested blockquotes, publisher figure/table labels, and object links. Reuse MDPI's visible-table target mapping before DOM normalization and after rendering. Correct publisher-specific extraction and arXiv frontmatter icon handling without changing PDF converter output.
+- Advance the extraction revision to 12 so cached output uses the updated extraction rules. Refresh the affected golden baselines and regression coverage while retaining acquisition provenance; align provider architecture, extraction, and browser runtime documentation with the implementation.
+
+## 7.5.0 - 2026-11-11
+
+### Offline runtimes and installation
+
+- Bundle official Node.js 26.13.0 independently on Linux x64, macOS arm64 and Windows x64. Formula tools, Playwright and Byparr use the bundled runtime through `MATHML_TO_LATEX_NODE_BIN` and `PLAYWRIGHT_NODEJS_PATH`, preserving explicit environment overrides and the original Playwright package. Pin archive URLs and official SHA-256 in the installer manifest; include licenses, provenance and staged executable digests in offline dependency evidence and SBOMs.
+- Upgrade the Windows embedded runtime to official CPython 3.14.10 x64. Move native builds, dependency snapshots and evidence to `windows-x86_64-cp314` while retaining the public installer filename. Validate fresh installation, upgrades from the pinned 7.4.2 cp313 installer, user configuration/download preservation and host integration.
+- Default Linux offline installation to `/usr/bin/python3`, and retain PATH-based `python3` on macOS. Add `--python <interpreter>` / `--python=<interpreter>` with priority over `PAPER_FETCH_OFFLINE_PYTHON_BIN`; record the selected absolute interpreter path for CLI and MCP, and report missing or incompatible interpreters before installation.
+
+### Dependencies and formula tools
+
+- Upgrade InvisiblePlaywright to 0.49.1 and invisible-core to 61.62.0; refresh Byparr private wheels to FastAPI 0.162.4 and annotated-doc 0.0.6 with verified hashes. Update Python locks for filelock 4.2.10, jsonpointer 3.11, markdown-it-py 4.3.0, regex 2026.11.9 and soupsieve 4.1, retaining interpreter-specific branches and Python 3.11–3.14 support. Keep Playwright 1.62.0, trafilatura 2.2.0 and pyee 13.0.1.
+- Update formula dependencies to minimatch 11.0.7, balanced-match 5.0.0 and commander 15.1.0, with the latter two overrides limited to their upstream consumers. Require Node.js 22.12.0 or later for formula workspaces; check all installed dependency versions against the lockfile and reinstall stale transitive dependencies with `npm ci`. An outdated Node runtime reports an optional-backend warning while preserving the core installation.
+
+- Wait for newly created shared Camoufox pages to reach the Byparr controller within the existing operation deadline, preventing cross-process page-registration races during article and asset navigation.
 
 ## 7.4.2 - 2026-11-09
 

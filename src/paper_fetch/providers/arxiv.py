@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall
-
+import re
+import time
+import urllib.parse
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from collections.abc import Mapping, Sequence
-import urllib.parse
-import re
-import time
 
 from ..arxiv_id import (
     arxiv_id_from_doi,
@@ -21,16 +19,16 @@ from ..arxiv_id import (
     normalize_arxiv_id,
 )
 from ..config import build_publisher_user_agent, build_user_agent
-from ..failure import FailureDiagnostics
+from ..extraction.html import assets as html_assets
 from ..extraction.html.availability_policy import AvailabilityPolicy
 from ..extraction.html.provider_rules import ProviderHtmlRules
-from ..extraction.html import assets as html_assets
+from ..failure import FailureDiagnostics
 from ..http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-    HttpTransport,
     PDF_MIME_TYPE,
-    RequestFailure,
+    HttpTransport,
     RequestCancelledError,
+    RequestFailure,
     classify_network_error,
 )
 from ..metadata.types import ProviderMetadata
@@ -40,10 +38,15 @@ from ..models import (
     article_from_markdown,
     metadata_only_article,
 )
-from ..provider_contracts import ProviderRouteSpec, ProviderSpec
+from ..quality.access_boundary import propagate_paywall
+from ..reason_codes import ERROR, NO_ACCESS, NO_RESULT, NOT_SUPPORTED, OK, PDF_FALLBACK
 from ..runtime import RuntimeContext
-from ..tracing import download_marker, fulltext_marker, trace_from_markers
+from ..tracing import download_event, fulltext_event
 from ..utils import empty_asset_results, normalize_text
+from ._arxiv_asset_strategy import (
+    ArxivHtmlAssetDownloadPlan,
+    download_arxiv_html_figure_assets,
+)
 from ._arxiv_assets import (
     ARXIV_IMAGE_ACCEPT,
     _arxiv_asset_download_concurrency,
@@ -51,15 +54,15 @@ from ._arxiv_assets import (
     inline_arxiv_source_assets_in_markdown,
     reconcile_arxiv_body_assets,
 )
-from ._arxiv_asset_strategy import (
-    ArxivHtmlAssetDownloadPlan,
-    download_arxiv_html_figure_assets,
-)
 from ._arxiv_atom import (
     ARXIV_API_DELAY_SECONDS,
     ARXIV_API_NUM_RETRIES,
     ARXIV_API_TIMEOUT_SECONDS,
+)
+from ._arxiv_atom import (
     ArxivSearch as _ArxivSearch,
+)
+from ._arxiv_atom import (
     InternalArxivApiClient as _InternalArxivApiClient,
 )
 from ._arxiv_html import _extract_arxiv_html_markdown, _looks_like_html
@@ -70,10 +73,12 @@ from ._arxiv_metadata import (
     _merge_arxiv_metadata_layers,
     _minimal_arxiv_metadata,
     arxiv_metadata_probe_short_circuit,
+)
+from ._arxiv_metadata import (
     metadata_from_arxiv_result as _metadata_from_arxiv_result,
 )
+from ._definitions import PROVIDER_DEFINITIONS
 from ._payloads import build_provider_payload
-from ._pdf_fallback import PdfFallbackStrategy, PdfFetchFailure, fetch_pdf_over_http
 from ._pdf_common import (
     default_pdf_headers,
     pdf_asset_output_dir,
@@ -81,14 +86,14 @@ from ._pdf_common import (
     pdf_fetch_result_assets,
     pdf_fetch_result_warnings,
 )
+from ._pdf_fallback import PdfFallbackStrategy, PdfFetchFailure, fetch_pdf_over_http
 from ._registry import ProviderBundle
 from ._waterfall import (
     DEFAULT_WATERFALL_CONTINUE_CODES,
-    ProviderWaterfallStep,
     ProviderWaterfallState,
+    ProviderWaterfallStep,
     run_provider_waterfall,
 )
-from ..reason_codes import ERROR, NO_ACCESS, NO_RESULT, NOT_SUPPORTED, OK, PDF_FALLBACK
 from .base import (
     ProviderArtifacts,
     ProviderClient,
@@ -99,6 +104,8 @@ from .base import (
     map_request_failure,
     summarize_capability_status,
 )
+
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["arxiv"]
 
 
 class ArxivClient(ProviderClient):
@@ -281,7 +288,9 @@ class ArxivClient(ProviderClient):
             return payload
         content = payload.content
         content_metadata = (
-            content.merged_metadata if content is not None else payload.merged_metadata
+            content.merged_metadata
+            if content is not None
+            else payload.content.merged_metadata
         )
         references = (
             list(content_metadata.get("references") or [])
@@ -359,7 +368,7 @@ class ArxivClient(ProviderClient):
             reason="Downloaded full text from arXiv official HTML.",
             extracted_assets=extraction.extracted_assets,
             warnings=extraction.warnings,
-            trace_markers=[fulltext_marker(self.name, "ok", route="html")],
+            trace_events=[fulltext_event(self.name, "ok", route="html")],
         )
 
     def _fetch_pdf_payload(
@@ -487,8 +496,8 @@ class ArxivClient(ProviderClient):
                     label="html",
                     route_name="official_html",
                     run=run_html,
-                    failure_marker=fulltext_marker(self.name, "fail", route="html"),
-                    success_markers=(fulltext_marker(self.name, "ok", route="html"),),
+                    failure_event=fulltext_event(self.name, "fail", route="html"),
+                    success_events=(fulltext_event(self.name, "ok", route="html"),),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
                         "arXiv official HTML route was not usable "
@@ -499,9 +508,9 @@ class ArxivClient(ProviderClient):
                     label="pdf",
                     route_name="direct_pdf",
                     run=run_pdf,
-                    failure_marker=fulltext_marker(self.name, "fail", route="pdf"),
-                    success_markers=(
-                        fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+                    failure_event=fulltext_event(self.name, "fail", route="pdf"),
+                    success_events=(
+                        fulltext_event(self.name, "ok", route=PDF_FALLBACK),
                     ),
                     continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     failure_warning=lambda failure, _state: (
@@ -572,14 +581,14 @@ class ArxivClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         arxiv_id = normalize_arxiv_id(
             str((merged_metadata or {}).get("arxiv_id") or "")
         ) or _arxiv_id_from_metadata_or_doi(doi, merged_metadata or {})
-        article_id = arxiv_id or normalize_text(doi) or raw_payload.source_url
+        article_id = arxiv_id or normalize_text(doi) or raw_payload.content.source_url
         article_html = bytes(
-            content.body if content is not None else raw_payload.body or b""
+            content.body if content is not None else raw_payload.content.body or b""
         ).decode("utf-8", errors="replace")
         result = (
             download_arxiv_html_figure_assets(
@@ -591,7 +600,7 @@ class ArxivClient(ProviderClient):
                     source_url=normalize_text(
                         content.source_url
                         if content is not None
-                        else raw_payload.source_url
+                        else raw_payload.content.source_url
                     ),
                     extracted_assets=(
                         content.extracted_assets if content is not None else []
@@ -647,7 +656,7 @@ class ArxivClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_metadata = dict(
             merged_metadata if isinstance(merged_metadata, Mapping) else metadata
@@ -680,10 +689,7 @@ class ArxivClient(ProviderClient):
             )
         default_route = PDF_FALLBACK if route == PDF_FALLBACK else "html"
         trace = list(
-            raw_payload.trace
-            or trace_from_markers(
-                [fulltext_marker(self.name, "ok", route=default_route)]
-            )
+            raw_payload.trace or [fulltext_event(self.name, "ok", route=default_route)]
         )
         warnings = list(raw_payload.warnings)
         if asset_failures:
@@ -780,9 +786,7 @@ class ArxivClient(ProviderClient):
             asset_failures=list(artifacts.asset_failures),
             allow_related_assets=ancillary is not None,
             text_only=not all_assets,
-            skip_trace=trace_from_markers(
-                [download_marker("arxiv_assets_skipped_text_only")]
-            )
+            skip_trace=[download_event("arxiv_assets_skipped_text_only")]
             if not all_assets
             else [],
         )
@@ -796,44 +800,10 @@ __all__ = [
 PROVIDER_BUNDLE = ProviderBundle(
     client_factory=ArxivClient,
     metadata_probe_short_circuit=arxiv_metadata_probe_short_circuit,
-    catalog=ProviderSpec(
-        name="arxiv",
-        display_name="arXiv",
-        official=True,
-        domains=("arxiv.org",),
-        doi_prefixes=("10.48550/",),
-        publisher_aliases=("arxiv",),
-        asset_default="body",
-        probe_capability="metadata_api",
-        provider_managed_abstract_only=False,
-        status_order=7,
-        persist_provider_html=True,
-        routes=(
-            ProviderRouteSpec(
-                name="atom_metadata",
-                kind="metadata",
-                transport="api",
-                timeout_seconds=60,
-                qps=1,
-            ),
-            ProviderRouteSpec(name="official_html", kind="html"),
-            ProviderRouteSpec(
-                name="direct_pdf",
-                kind="pdf",
-                requires_pdf_conversion=True,
-            ),
-            ProviderRouteSpec(
-                name="source_assets",
-                kind="assets",
-                hosts=("arxiv.org",),
-                qps=1,
-                asset_scope="all",
-            ),
-        ),
-    ),
+    catalog=_PROVIDER_DEFINITION.catalog,
     html_rules=ProviderHtmlRules(
-        name="arxiv",
+        name=_PROVIDER_DEFINITION.rules_name,
         availability=AvailabilityPolicy(name="arxiv"),
     ),
-    sources=("arxiv_html", "arxiv_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
 )

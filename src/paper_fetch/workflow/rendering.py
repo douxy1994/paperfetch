@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from ..models.markdown import replace_markdown_image_url
-
 import os
 import re
 import urllib.parse
+from collections.abc import Callable, Mapping
+from html import escape, unescape
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable, Mapping
 
+from ..acquisition import is_pdf_article
 from ..artifacts import ArtifactStore
 from ..extraction.html.asset_fields import MARKDOWN_ASSET_REFERENCE_FIELDS
 from ..markdown.images import render_markdown_image, short_image_alt
@@ -18,16 +18,17 @@ from ..models import ArticleModel, FetchEnvelope, OutputMode, RenderOptions
 from ..models.markdown import (
     image_reference_basename,
     image_reference_candidates,
+    replace_markdown_image_url,
     replace_markdown_images,
 )
+from ..publication_dates import citation_date
 from ..reason_codes import FULLTEXT, METADATA_ONLY
 from ..tracing import (
     TraceEvent,
-    download_marker,
-    fallback_marker,
-    project_source_trail_trace,
-    source_trail_from_trace,
-    trace_from_markers,
+    download_event,
+    extend_trace,
+    fallback_event,
+    merge_trace,
 )
 from ..utils import (
     _extract_year,
@@ -44,21 +45,15 @@ def finalize_article(
     article: ArticleModel,
     *,
     warnings: list[str] | None = None,
-    source_trail: list[str] | None = None,
     trace: list[TraceEvent] | None = None,
 ) -> ArticleModel:
     extend_unique(article.quality.warnings, list(warnings or []))
-    if source_trail or trace:
-        projected = project_source_trail_trace(
-            [*article.quality.source_trail, *list(source_trail or [])],
-            trace,
-        )
-        article.quality.source_trail = source_trail_from_trace(projected)
+    article.trace = merge_trace(article.trace, trace)
     return article
 
 
 def public_source_for_article(article: ArticleModel) -> str:
-    if fallback_marker(METADATA_ONLY) in article.quality.source_trail:
+    if fallback_event(METADATA_ONLY) in article.trace:
         return METADATA_ONLY
     return article.source
 
@@ -221,8 +216,6 @@ def rewrite_markdown_asset_links(
     if not markdown or article is None:
         return markdown
 
-    from ..acquisition import is_pdf_article
-
     preserve_pdf = is_pdf_article(envelope.article)
     local_assets_by_basename = _local_asset_lookup_by_basename(
         envelope.article, target_path=target_path
@@ -233,6 +226,22 @@ def rewrite_markdown_asset_links(
             target_path=target_path,
         )
     )
+
+    def local_image(destination: str) -> tuple[str | None, Any | None]:
+        candidates = image_reference_candidates(destination)
+        for candidate in candidates:
+            if candidate in local_assets_by_reference:
+                return local_assets_by_reference[candidate]
+        for candidate in candidates:
+            if match := local_assets_by_candidate_basename.get(
+                image_reference_basename(candidate)
+            ):
+                return match
+        if match := local_assets_by_basename.get(
+            _remote_asset_basename(destination) or ""
+        ):
+            return match
+        return relative_asset_link(destination, target_path=target_path), None
 
     def rewrite_inline_match(match: re.Match[str]) -> str:
         prefix = match.group(1)
@@ -296,30 +305,7 @@ def rewrite_markdown_asset_links(
                 relative_path=local_path,
                 title=image.title,
             )
-        destination_candidates = image_reference_candidates(destination)
-        relative_path: str | None = None
-        matched_asset: Any | None = None
-        for candidate in destination_candidates:
-            match_value = local_assets_by_reference.get(candidate)
-            if match_value is not None:
-                relative_path, matched_asset = match_value
-                break
-        if relative_path is None:
-            for candidate in destination_candidates:
-                match_value = local_assets_by_candidate_basename.get(
-                    image_reference_basename(candidate)
-                )
-                if match_value is not None:
-                    relative_path, matched_asset = match_value
-                    break
-        if relative_path is None:
-            match_value = local_assets_by_basename.get(
-                _remote_asset_basename(destination) or ""
-            )
-            if match_value is not None:
-                relative_path, matched_asset = match_value
-        if relative_path is None:
-            relative_path = relative_asset_link(destination, target_path=target_path)
+        relative_path, matched_asset = local_image(destination)
         if relative_path is None:
             if preserve_pdf:
                 return image.text
@@ -340,6 +326,15 @@ def rewrite_markdown_asset_links(
         )
 
     markdown = replace_markdown_images(markdown, rewrite_image)
+    if article.source == "rsc_html":
+        # Images in merged table cells use HTML so they render inside the table.
+        def rewrite_table_image(match: re.Match[str]) -> str:
+            path, _asset = local_image(unescape(match[2]))
+            return f'{match[1]}{escape(path, quote=True)}"' if path else match[0]
+
+        markdown = re.sub(
+            r'(<img\b[^>]*?\bsrc=")([^"]+)"', rewrite_table_image, markdown
+        )
     return re.sub(
         r"((?<!!)\[[^\]]*\]\()([^)]+)(\))",
         rewrite_inline_match,
@@ -363,7 +358,7 @@ def _markdown_filename(
         envelope.article.metadata if envelope.article is not None else envelope.metadata
     )
     authors = list(meta.authors) if meta and meta.authors else None
-    year = _extract_year(meta.published if meta else None)
+    year = _extract_year(citation_date(meta.publication_dates if meta else []))
     title = meta.title if meta else None
     suffix = "_supplementary" if envelope.target == "supplementary" else ""
     return f"{format_paper_stem(authors, year, title, doi=envelope.doi)}{suffix}.md"
@@ -373,10 +368,10 @@ def _extend_envelope_status(
     envelope: FetchEnvelope,
     *,
     warnings: list[str] | None = None,
-    source_trail: list[str] | None = None,
+    events: list[TraceEvent] | None = None,
 ) -> None:
     extend_unique(envelope.quality.warnings, warnings)
-    extend_unique(envelope.quality.source_trail, source_trail)
+    extend_trace(envelope.trace, events)
 
 
 def save_markdown_to_disk(
@@ -396,7 +391,9 @@ def save_markdown_to_disk(
             and envelope.markdown is not None
         )
         or (
-            envelope.content_kind == FULLTEXT and envelope.markdown and envelope.article
+            envelope.quality.content_kind == FULLTEXT
+            and envelope.markdown
+            and envelope.article
         )
     )
     if not has_usable_fulltext:
@@ -405,7 +402,7 @@ def save_markdown_to_disk(
             warnings=[
                 f"{request_label} was set but full text was not available; nothing written to disk."
             ],
-            source_trail=[download_marker("markdown_skipped_no_fulltext")],
+            events=[download_event("markdown_skipped_no_fulltext")],
         )
         return None
 
@@ -426,7 +423,7 @@ def save_markdown_to_disk(
     _extend_envelope_status(
         envelope,
         warnings=[message],
-        source_trail=[download_marker("markdown", "saved")],
+        events=[download_event("markdown", "saved")],
     )
     return target
 
@@ -452,16 +449,18 @@ def build_fetch_envelope(
         else None
     )
     metadata = article.metadata if "metadata" in modes else None
-    return FetchEnvelope(
+    envelope = FetchEnvelope(
         doi=article.doi,
         source=public_source_for_article(article),
-        has_fulltext=article.quality.has_fulltext,
         acquisition=article.acquisition,
-        source_trail=list(article.quality.source_trail),
-        trace=list(trace or trace_from_markers(article.quality.source_trail)),
+        trace=list(trace or article.trace),
         quality=article.quality,
+        diagnostics=dict(article.diagnostics),
         article=article if "article" in modes else None,
         markdown=markdown,
         metadata=metadata,
         diagnostic_artifacts=[dict(item) for item in (diagnostic_artifacts or [])],
     )
+    if hasattr(article, "_asset_context"):
+        envelope.__dict__["_asset_context"] = article._asset_context
+    return envelope

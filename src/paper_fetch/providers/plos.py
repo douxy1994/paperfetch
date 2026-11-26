@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall
-
-from dataclasses import asdict
-from pathlib import Path
-from typing import Any
-from collections.abc import Mapping, Sequence
 import re
 import threading
 import urllib.parse
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 
 from ..config import build_publisher_user_agent, resolve_asset_download_concurrency
-from ..failure import FailureDiagnostics
 from ..extraction.html.assets import (
     FIGURE_KIND,
     SUPPLEMENTARY_KIND,
@@ -25,15 +22,16 @@ from ..extraction.html.assets import (
 )
 from ..extraction.html.availability_policy import AvailabilityPolicy
 from ..extraction.html.provider_rules import ProviderFrontMatterRules, ProviderHtmlRules
+from ..failure import FailureDiagnostics
 from ..http import (
+    PDF_MIME_TYPE,
     HttpRequestPolicy,
     HttpTransport,
-    PDF_MIME_TYPE,
     RequestFailure,
     redact_url_for_cache,
 )
-from ..http.provider_policy import provider_request_policy
 from ..http.headers import header_value
+from ..http.provider_policy import provider_request_policy
 from ..journal_routes import provider_journal_mapping
 from ..models import (
     AssetProfile,
@@ -42,16 +40,15 @@ from ..models import (
     metadata_only_article,
 )
 from ..provider_catalog import (
-    BodyTextThresholds,
-    ProviderRouteSpec,
-    ProviderSpec,
     provider_body_text_thresholds,
     provider_pdf_path_templates,
     provider_xml_path_templates,
 )
 from ..publisher_identity import normalize_doi
+from ..quality.access_boundary import propagate_paywall
+from ..reason_codes import NO_RESULT, OK, PDF_FALLBACK
 from ..runtime import RuntimeContext
-from ..tracing import download_marker, fulltext_marker, trace_from_markers
+from ..tracing import download_event, fulltext_event
 from ..utils import empty_asset_results, normalize_text
 from ..xml_security import XmlParseFailure, parse_xml
 from ._article_markdown_common import XLINK_HREF, iter_descendants, xml_local_name
@@ -60,6 +57,7 @@ from ._article_markdown_jats import (
     assess_jats_body_availability,
     parse_jats_xml,
 )
+from ._definitions import PROVIDER_DEFINITIONS
 from ._payloads import build_provider_payload
 from ._pdf_common import (
     default_pdf_headers,
@@ -81,7 +79,8 @@ from .base import (
     map_request_failure,
     summarize_capability_status,
 )
-from ..reason_codes import NO_RESULT, OK, PDF_FALLBACK
+
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["plos"]
 
 PLOS_JOURNAL_PATHS = provider_journal_mapping("plos", "journal_paths")
 PLOS_DOI_JOURNAL_PATTERN = re.compile(
@@ -621,7 +620,7 @@ class PlosClient(ProviderClient):
             },
             reason="Downloaded full text from the PLOS public JATS XML route.",
             extracted_assets=extraction.assets,
-            trace_markers=[fulltext_marker(self.name, "ok", route="xml")],
+            trace_events=[fulltext_event(self.name, "ok", route="xml")],
         )
 
     def _fetch_pdf_payload(
@@ -685,9 +684,9 @@ class PlosClient(ProviderClient):
                 *pdf_fetch_result_warnings(pdf_result),
                 f"PLOS XML route was not usable ({xml_failure_message}); used printable PDF fallback.",
             ],
-            trace_markers=[
-                fulltext_marker(self.name, "fail", route="xml"),
-                fulltext_marker(self.name, "ok", route=PDF_FALLBACK),
+            trace_events=[
+                fulltext_event(self.name, "fail", route="xml"),
+                fulltext_event(self.name, "ok", route=PDF_FALLBACK),
             ],
             needs_local_copy=True,
         )
@@ -732,10 +731,10 @@ class PlosClient(ProviderClient):
             combined.code,
             "PLOS full-text routes were not usable. " + combined.message,
             warnings=combined.warnings,
-            source_trail=[
-                fulltext_marker(self.name, "fail", route="xml"),
-                fulltext_marker(self.name, "fail", route="pdf"),
-                *combined.source_trail,
+            trace=[
+                fulltext_event(self.name, "fail", route="xml"),
+                fulltext_event(self.name, "fail", route="pdf"),
+                *combined.trace,
             ],
         )
 
@@ -799,7 +798,7 @@ class PlosClient(ProviderClient):
             normalize_doi(str((merged_metadata or {}).get("doi") or doi or ""))
             or normalize_doi(doi)
             or normalize_text(str(metadata.get("title") or ""))
-            or raw_payload.source_url
+            or raw_payload.content.source_url
         )
 
         body_result = (
@@ -901,7 +900,7 @@ class PlosClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_metadata = dict(
             merged_metadata if isinstance(merged_metadata, Mapping) else metadata
@@ -913,8 +912,7 @@ class PlosClient(ProviderClient):
             content.route_kind if content is not None else ""
         ).lower()
         trace = list(
-            raw_payload.trace
-            or trace_from_markers([fulltext_marker(self.name, "ok", route="xml")])
+            raw_payload.trace or [fulltext_event(self.name, "ok", route="xml")]
         )
         warnings = list(raw_payload.warnings)
         if asset_failures:
@@ -1006,9 +1004,7 @@ class PlosClient(ProviderClient):
             asset_failures=list(artifacts.asset_failures),
             allow_related_assets=False,
             text_only=not pdf_assets,
-            skip_trace=trace_from_markers(
-                [download_marker("plos_assets_skipped_text_only")]
-            )
+            skip_trace=[download_event("plos_assets_skipped_text_only")]
             if not pdf_assets
             else [],
         )
@@ -1019,52 +1015,9 @@ __all__ = ["PlosClient"]
 
 PROVIDER_BUNDLE = ProviderBundle(
     client_factory=PlosClient,
-    catalog=ProviderSpec(
-        name="plos",
-        display_name="PLOS",
-        official=True,
-        domains=("journals.plos.org",),
-        doi_prefixes=("10.1371/",),
-        publisher_aliases=(
-            "plos",
-            "public library of science",
-            "public library of science (plos)",
-        ),
-        asset_default="body",
-        probe_capability="routing_signal",
-        provider_managed_abstract_only=False,
-        status_order=13,
-        domain_suffixes=("plos.org",),
-        xml_path_templates=("/{journal_path}/article/file?id={doi}&type=manuscript",),
-        pdf_path_templates=("/{journal_path}/article/file?id={doi}&type=printable",),
-        emits_html_managed_marker=False,
-        html_capable=False,
-        xml_root_tags=("article",),
-        xml_file_tokens=("10.1371", "plos"),
-        body_text_thresholds=BodyTextThresholds(min_chars=1200),
-        routes=(
-            ProviderRouteSpec(name="metadata", kind="metadata"),
-            ProviderRouteSpec(
-                name="xml",
-                kind="xml",
-                hosts=("plos.org", "doi.org", "storage.googleapis.com"),
-            ),
-            ProviderRouteSpec(
-                name="direct_pdf",
-                kind="pdf",
-                hosts=("plos.org", "storage.googleapis.com"),
-                requires_pdf_conversion=True,
-            ),
-            ProviderRouteSpec(
-                name="assets",
-                kind="assets",
-                hosts=("plos.org", "storage.googleapis.com"),
-                asset_scope="body",
-            ),
-        ),
-    ),
+    catalog=_PROVIDER_DEFINITION.catalog,
     html_rules=ProviderHtmlRules(
-        name="plos",
+        name=_PROVIDER_DEFINITION.rules_name,
         front_matter=ProviderFrontMatterRules(
             exact_texts=(),
             contains_tokens=(),
@@ -1072,6 +1025,6 @@ PROVIDER_BUNDLE = ProviderBundle(
         ),
         availability=AvailabilityPolicy(name="plos"),
     ),
-    sources=("plos_xml", "plos_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
     render_policy=ProviderRenderPolicy(rewrite_asset_links=_rewrite_plos_asset_links),
 )

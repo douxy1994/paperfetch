@@ -1,6 +1,13 @@
 {
   "version": 2,
   "modules": {
+    "tests/unit/test_ams_url_identity.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Modern AMS URL identity, resolver fast path, auth handoff, batch deduplication and compatible cache lookup.",
+        "reason": "Exercises URL contracts and boundary mocks without full-paper source inputs."
+      }
+    },
     "tests/unit/test_update.py": {
       "default": {
         "kind": "infrastructure",
@@ -320,13 +327,6 @@
       "default": {
         "kind": "mechanism",
         "scope": "browser asset download",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_browser_image_payload.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "browser image payload",
         "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
       }
     },
@@ -838,82 +838,6 @@
         }
       }
     },
-    "tests/unit/test_mcp_async_tools.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp async tools",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_batch_fetch.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp batch fetch",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_batch_resolve_payloads.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp batch resolve payloads",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_browser_preflight.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp browser preflight",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_cache_compact.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp cache compact",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_fetch_acceptance.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp fetch acceptance",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_input_schema_contract.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp input schema contract",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_logging_inline_images.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp logging inline images",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_payload_cache.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp payload cache",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
-    "tests/unit/test_mcp_provider_catalog.py": {
-      "default": {
-        "kind": "infrastructure",
-        "scope": "mcp provider catalog"
-      }
-    },
-    "tests/unit/test_mcp_server.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp server",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
     "tests/unit/test_mdpi_provider.py": {
       "default": {
         "kind": "mechanism",
@@ -1283,6 +1207,13 @@
         "kind": "mechanism",
         "scope": "route execution policy",
         "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
+      }
+    },
+    "tests/unit/test_rsc_provider.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "RSC DOI and URL resolution, PDF candidate order, metadata fallback, and confirmed paywall stop.",
+        "reason": "Uses minimal article fragments and mocks the HTTP and browser boundaries."
       }
     },
     "tests/unit/test_royalsocietypublishing_provider.py": {
@@ -1661,13 +1592,6 @@
         "scope": "Canonical build reuse preserves caller isolation and route distinctions."
       }
     },
-    "tests/integration/test_mcp_integration.py": {
-      "default": {
-        "kind": "mechanism",
-        "scope": "mcp integration",
-        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
-      }
-    },
     "tests/integration/test_offline_evidence.py": {
       "default": {
         "kind": "infrastructure",
@@ -1695,7 +1619,7 @@
     "tests/integration/test_paywall_stop_replay.py": {
       "default": {
         "kind": "mechanism",
-        "scope": "Real subscription HTML stops fetching and still lands CLI/MCP reports.",
+        "scope": "Real subscription HTML stops fetching and still lands CLI reports.",
         "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
       }
     },
@@ -1728,7 +1652,7 @@
     "tests/integration/test_tandf_lst_replay.py": {
       "default": {
         "kind": "mechanism",
-        "scope": "Replay the publisher HTML through provider, service, CLI and MCP outputs.",
+        "scope": "Replay the publisher HTML through provider, service, CLI and CLI outputs.",
         "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
       }
     },
@@ -2598,6 +2522,10 @@
             "evidence_tests": [],
             "remaining": []
           }
+        },
+        "test_historical_readable_copies_restore_original_bytes_and_image_identity": {
+          "kind": "infrastructure",
+          "scope": "核对历史归档与本地派生副本的相对路径、同批次文件哈希和逐字节可逆性。"
         }
       }
     },
@@ -3372,6 +3300,19 @@
         }
       }
     },
+    "tests/golden/test_rsc_provider.py": {
+      "default": {
+        "kind": "content",
+        "scope": "Four captured RSC HTML articles and their persisted Markdown, source order, merged table cells, figure and formula bytes, and supplementary ownership. Existing PDF replay checks identity and converter passthrough.",
+        "primary": [
+          "source"
+        ],
+        "auxiliary": [
+          "asset",
+          "snapshot"
+        ]
+      }
+    },
     "tests/golden/test_royalsocietypublishing_provider.py": {
       "default": {
         "kind": "content",
@@ -3610,19 +3551,7 @@
     "tests/live/test_live_ieee_protected.py": {
       "default": {
         "kind": "content",
-        "scope": "在线 provider/MCP 身份、正文可用性与资产契约；本轮仅收集分类，不作离线原文覆盖。",
-        "primary": [
-          "live_response"
-        ],
-        "auxiliary": [
-          "snapshot"
-        ]
-      }
-    },
-    "tests/live/test_live_mcp.py": {
-      "default": {
-        "kind": "content",
-        "scope": "在线 provider/MCP 身份、正文可用性与资产契约；本轮仅收集分类，不作离线原文覆盖。",
+        "scope": "在线 provider/CLI 身份、正文可用性与资产契约；本轮仅收集分类，不作离线原文覆盖。",
         "primary": [
           "live_response"
         ],
@@ -3634,7 +3563,7 @@
     "tests/live/test_live_publishers.py": {
       "default": {
         "kind": "content",
-        "scope": "在线 provider/MCP 身份、正文可用性与资产契约；本轮仅收集分类，不作离线原文覆盖。",
+        "scope": "在线 provider/CLI 身份、正文可用性与资产契约；本轮仅收集分类，不作离线原文覆盖。",
         "primary": [
           "live_response"
         ],
@@ -4569,6 +4498,13 @@
         "reason": "真实浏览器验证最小分页/懒加载与缺失报告契约，不声明线上可用性。"
       }
     },
+    "tests/unit/test_oxford_supplementary.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Oxford independent supplementary index, signed attachment discovery, identity, archival and partial failure contracts.",
+        "reason": "Minimal HTML snippets and provider boundary mocks; no live publisher availability claim."
+      }
+    },
     "tests/unit/test_supplementary.py": {
       "default": {
         "kind": "mechanism",
@@ -4579,7 +4515,7 @@
     "tests/integration/test_supplementary.py": {
       "default": {
         "kind": "infrastructure",
-        "scope": "Real local HTTP requests and attachment downloads through CLI/MCP single and batch outputs."
+        "scope": "Real local HTTP requests and attachment downloads through CLI single and batch outputs."
       }
     },
     "tests/unit/test_supplementary_elsevier_auth.py": {
@@ -4707,6 +4643,191 @@
         "kind": "mechanism",
         "scope": "All browser provider aliases preserve state bindings; challenge detection and solver diagnostic contracts.",
         "reason": "Minimal configuration scenarios and private solver boundary doubles; real process/navigation evidence is integration."
+      }
+    },
+    "tests/integration/test_node_runtime.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Node archive staging, hash verification, Playwright driver lifecycle and formula Node package interfaces.",
+        "reason": "Generated archive fixtures and real subprocess contracts verify installation and runtime interfaces without paper content."
+      }
+    },
+    "tests/unit/test_audit_extraction_links_and_structure.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "November extraction audit: explicit aliases, source links, typed images, quotes, code runs, grouped headers and attachment identity",
+        "reason": "最小 HTML/XML 和模型片段验证内部契约。"
+      }
+    },
+    "tests/golden/test_november_extraction_audit.py": {
+      "default": {
+        "kind": "content",
+        "scope": "November audit persisted current outputs and historical HTML replay; PDF title metadata only",
+        "primary": [
+          "source"
+        ],
+        "auxiliary": [
+          "asset",
+          "snapshot"
+        ]
+      }
+    },
+    "tests/unit/test_provider_definitions.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "静态 provider 定义冲突与选中实现导入失败的局部隔离。",
+        "reason": "最小契约场景、独立 Python 进程或真实线程配合边界 mock；不使用论文内容作为完整性证据。"
+      }
+    },
+    "tests/unit/test_result_assembly_contracts.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "统一组装对主接口与 raw-only 接口的调用、异常、trace、PDF 资产与请求状态恢复契约。",
+        "reason": "最小契约场景、独立 Python 进程或真实线程配合边界 mock；不使用论文内容作为完整性证据。"
+      }
+    },
+    "tests/integration/test_provider_import_isolation.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "独立进程内静态 catalog、规则别名按需加载和并发首次导入契约。",
+        "reason": "最小契约场景、独立 Python 进程或真实线程配合边界 mock；不使用论文内容作为完整性证据。"
+      }
+    },
+    "tests/integration/test_browser_session_ownership.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "真实线程下浏览器会话复用、出版社切换、child 隔离及取消后的关闭顺序；浏览器创建使用边界 mock。",
+        "reason": "最小契约场景、独立 Python 进程或真实线程配合边界 mock；不使用论文内容作为完整性证据。"
+      }
+    },
+    "tests/unit/test_native_models.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "provider payloads",
+        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。",
+        "template_gap": "该模块手写片段／注入分支没有逐用例绑定真实出版社模板；真实覆盖仅由 content 登记承担，本轮不补采。",
+        "template_review": {
+          "status": "mechanism",
+          "scope": "typed content 字段投影、序列化、replace、trace 和 artifact store 约定；纯数据契约。",
+          "evidence_tests": [],
+          "remaining": []
+        }
+      }
+    },
+    "tests/unit/test_publication_metadata.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Typed date/relationship codecs and weighted one-to-one identity matching on minimal upstream records.",
+        "reason": "只验证最小元数据片段和评分契约，不宣称整篇内容覆盖。"
+      }
+    },
+    "tests/unit/test_targeted_assets.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "最小 HTML/XML 与下载边界 mock：定向图片选择、句柄资源和图片交付契约。",
+        "reason": "仅验证定向补图机制，不证明出版社正文完整性。"
+      }
+    },
+    "tests/integration/test_targeted_assets.py": {
+      "default": {
+        "kind": "infrastructure",
+        "scope": "真实 CLI 子进程，使用最小来源页和图片 transport double 验证资产交付、文件生命周期和 JSON。"
+      }
+    },
+    "tests/unit/test_browser_dependencies.py": {
+      "default": {
+        "kind": "infrastructure",
+        "scope": "platform browser dependency matrix and selected-engine boundaries"
+      }
+    },
+    "tests/integration/test_camoufox_preparation.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "camoufox backend",
+        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
+      }
+    },
+    "tests/unit/test_delivery_cache_compact.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "delivery cache compact",
+        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
+      }
+    },
+    "tests/unit/test_delivery_logging_inline_images.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "delivery logging inline images",
+        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
+      }
+    },
+    "tests/unit/test_delivery_payload_cache.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "delivery payload cache",
+        "reason": "最小片段、边界 mock 或流程契约，仅证明声明范围内的机制；不证明出版社原文完整性。"
+      }
+    },
+    "tests/unit/test_delivery_provider_catalog.py": {
+      "default": {
+        "kind": "infrastructure",
+        "scope": "delivery provider catalog"
+      }
+    },
+    "tests/unit/test_delivery_content_delivery.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "MCP content snapshot pagination, lifecycle, alias sharing and presentation contracts",
+        "reason": "Synthetic text and mocked fetch boundaries isolate delivery from provider acquisition."
+      }
+    },
+    "tests/unit/test_cli_delivery.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "CLI file receipts, profile admission and legacy migration contracts",
+        "reason": "最小片段和边界 mock 验证当前迁移行为。"
+      }
+    },
+    "tests/integration/test_profile_admission.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "CLI file receipts, profile admission and legacy migration contracts",
+        "reason": "最小片段和边界 mock 验证当前迁移行为。"
+      }
+    },
+    "tests/integration/test_cli_receipts.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Real CLI subprocess persistence and cancellation with synthetic acquisition",
+        "reason": "验证文件回执和逐项交付，不证明出版社抓取质量。"
+      }
+    },
+    "tests/integration/test_cli_resolution.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Resolve and check subprocess JSONL contracts",
+        "reason": "注入网络与可用性响应，验证 CLI 输出和结构化错误。"
+      }
+    },
+    "tests/unit/test_lookup.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Scoped lookup of historical receipt files",
+        "reason": "使用合成文件验证历史回查顺序、完整性条件和路径边界。"
+      }
+    },
+    "tests/integration/test_nature_reading_delivery.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "Nature URL and DOI batch deduplication, trace timing, and reading artifacts",
+        "reason": "固定 HTTP 响应隔离外部网络并验证 CLI 交付行为。"
+      }
+    },
+    "tests/unit/test_ams_auth_gate.py": {
+      "default": {
+        "kind": "mechanism",
+        "scope": "AMS verified profile gate, CLI authentication handoff, cache reuse and batch failure contracts.",
+        "reason": "最小状态摘要与边界 mock 验证认证前置，不证明远端访问或出版社内容完整性。"
       }
     }
   }

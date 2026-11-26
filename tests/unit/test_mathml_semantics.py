@@ -1,6 +1,7 @@
 """Minimal dimensions and source-error structure at the MathML boundary."""
 
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 
 import pytest
 
@@ -54,6 +55,7 @@ def test_mathml_node_boundaries_terminate_control_words_without_splitting_source
 )
 def test_source_operator_check_rejects_command_glue(symbol, good, bad):
     from bs4 import BeautifulSoup
+
     from tests.support.scientific_content import mathml_control_words_preserved
 
     source = BeautifulSoup(f"<math><mo>{symbol}</mo><mi>x</mi></math>", "xml").math
@@ -146,18 +148,20 @@ def test_oup_source_error_diagnostic_reaches_article_warning():
     metadata = {"doi": "10.1093/bioinformatics/btaa153", "title": "Example"}
     payload = RawFulltextPayload(
         provider="oxfordacademic",
-        source_url=source_url,
-        content_type="text/html",
-        body=b"<article/>",
         warnings=["existing warning"],
-        content=ProviderContent(
-            route_kind="html",
+        content=replace(
+            ProviderContent(
+                route_kind="html",
+                source_url=source_url,
+                content_type="text/html",
+                body=b"<article/>",
+                markdown_text="# Example\n\nReadable formula content.",
+                merged_metadata=metadata,
+                diagnostics={"extraction": {"source_mathml_error_count": 1}},
+            ),
             source_url=source_url,
             content_type="text/html",
             body=b"<article/>",
-            markdown_text="# Example\n\nReadable formula content.",
-            merged_metadata=metadata,
-            diagnostics={"extraction": {"source_mathml_error_count": 1}},
         ),
     )
     article = OxfordAcademicClient(HttpTransport(), {}).to_article_model(

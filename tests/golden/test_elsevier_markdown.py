@@ -1,18 +1,17 @@
 from __future__ import annotations
-from __future__ import annotations
-from __future__ import annotations
+
 import re
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import paper_fetch.providers.elsevier as elsevier_provider
+from paper_fetch.models import article_from_markdown, article_from_structure
 from paper_fetch.providers import (
     _article_markdown_elsevier_document as elsevier_document,
 )
-from paper_fetch.providers import elsevier as elsevier_provider
-from paper_fetch.models import article_from_structure
 from tests.golden_criteria import golden_criteria_asset, golden_criteria_scenario_asset
-from paper_fetch.models import article_from_markdown
 
 
 def build_elsevier_markdown(
@@ -25,7 +24,9 @@ def build_elsevier_markdown(
         "doi": "10.1016/test",
         "title": "Elsevier Markdown Example",
         "journal_title": "Example Journal",
-        "published": "2026-01-01",
+        "publication_dates": [
+            {"kind": "unspecified", "value": "2026-01-01", "source": "test"}
+        ],
         "landing_page_url": "https://example.test/article",
         "abstract": "",
     }
@@ -110,6 +111,7 @@ def _assert_markdown_table_row(
 class ElsevierMarkdownTests(unittest.TestCase):
     def test_apgeog_xml_preserves_author_abstract_and_textual_highlights(self) -> None:
         from bs4 import BeautifulSoup
+
         from tests.golden_corpus import golden_corpus_fixture_for_doi
         from tests.support.replay import build_article_from_fixture
         from tests.support.reviewed_publisher_content import _words
@@ -812,3 +814,39 @@ if __name__ == "__main__":
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_persisted_supplementary_appendices_keep_each_source_entry_once():
+    from bs4 import BeautifulSoup
+
+    for suffix in (
+        "ecolind.2023.110326",
+        "ecolind.2024.112140",
+        "jhydrol.2021.126210",
+        "rse.2024.114346",
+        "scitotenv.2022.158499",
+    ):
+        doi = "10.1016/j." + suffix
+        source = BeautifulSoup(
+            golden_criteria_asset(doi, "original.xml").read_bytes(), "xml"
+        )
+        markdown = golden_criteria_asset(doi, "extracted.md").read_text()
+        components = source.find("appendices").find_all("e-component")
+        assert components
+        for component in components:
+            label = (component.find("label") or component.find("alt-text")).get_text(
+                strip=True
+            )
+            locator = component.find("link")["locator"]
+            links = re.findall(r"\[([^\]]+)\]\(([^)]+)\)", markdown)
+            matches = [(name, url) for name, url in links if "-" + locator + "." in url]
+            assert len(matches) == 1 and matches[0][0] == label
+            for text in component.find_parent("para").find_all(
+                string=True, recursive=False
+            ):
+                if intro := text.strip():
+                    assert intro in markdown
+            if caption := component.find("caption"):
+                assert (
+                    " ".join(caption.stripped_strings).replace("\xa0", " ") in markdown
+                )

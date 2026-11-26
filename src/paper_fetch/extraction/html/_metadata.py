@@ -5,16 +5,21 @@ from __future__ import annotations
 import html
 import re
 import urllib.parse
+from collections.abc import Mapping
 from html.parser import HTMLParser
 from typing import Any, cast
-from collections.abc import Mapping
 
-from ...html_lookup import is_usable_html_lookup_title
+from ...html_lookup import (
+    is_html_lookup_challenge_title,
+    is_html_redirect_title,
+    is_usable_html_lookup_title,
+)
 from ...metadata.types import HtmlLookupHints, HtmlMetadata
-from ...utils import dedupe_authors
 from ...models import normalize_text
-from ...publisher_identity import normalize_doi
+from ...publication_dates import normalize_publication_dates, publication_date
 from ...publisher_identity import extract_doi as extract_doi_from_text
+from ...publisher_identity import normalize_doi
+from ...utils import dedupe_authors
 
 INPUT_TAG_PATTERN = re.compile(r"<input\b[^>]*>", flags=re.IGNORECASE)
 HTML_ATTRIBUTE_PATTERN = re.compile(
@@ -197,8 +202,12 @@ def parse_html_metadata(html_text: str, source_url: str) -> HtmlMetadata:
         parser.canonical_url or ""
     )
     html_title = normalize_text("".join(parser.title)) or None
-    if not is_usable_html_lookup_title(html_title):
-        html_title = lookup_hints.get("lookup_title")
+    lookup_title = lookup_hints.get("lookup_title")
+    challenge_title = is_html_lookup_challenge_title(html_title)
+    if lookup_title and lookup_hints.get("redirect_url"):
+        challenge_title = challenge_title or is_html_redirect_title(html_title)
+    if not html_title or challenge_title:
+        html_title = lookup_title
     title = first("citation_title", "dc.title", "og:title") or html_title or None
     abstract = first(*EXPLICIT_ABSTRACT_META_KEYS)
     journal_title = first(
@@ -207,12 +216,20 @@ def parse_html_metadata(html_text: str, source_url: str) -> HtmlMetadata:
     article_type = first(
         "citation_article_type", "dc.type", "prism.section", "article:section"
     )
-    published = first(
-        "citation_publication_date",
-        "citation_online_date",
-        "dc.date",
-        "prism.publicationdate",
-    )
+    dates = [
+        date
+        for key, kind in (
+            ("citation_publication_date", "unspecified"),
+            ("citation_online_date", "online"),
+            ("citation_date", "unspecified"),
+            ("dc.date.issued", "issued"),
+            ("dc.date.created", "created"),
+            ("dc.date", "unspecified"),
+            ("prism.publicationdate", "unspecified"),
+        )
+        for value in parser.meta.get(key, [])
+        for date in publication_date(kind, html.unescape(value), key)
+    ]
     citation_fulltext_html_url = normalize_lookup_url(
         first("citation_fulltext_html_url"), source_url
     )
@@ -232,14 +249,15 @@ def parse_html_metadata(html_text: str, source_url: str) -> HtmlMetadata:
         "abstract": abstract,
         "journal_title": journal_title,
         "article_type": article_type,
-        "published": published,
+        "publication_dates": dates,
         "landing_page_url": parser.canonical_url or source_url,
         "citation_fulltext_html_url": citation_fulltext_html_url,
         "citation_abstract_html_url": citation_abstract_html_url,
         "doi": doi,
         "keywords": list(dict.fromkeys(keywords)),
         "raw_meta": parser.meta,
-        "lookup_title": lookup_hints.get("lookup_title"),
+        "lookup_title": lookup_title,
+        **({"lookup_challenge_title": True} if challenge_title else {}),
         "lookup_redirect_url": lookup_hints.get("redirect_url"),
         "identifier_value": lookup_hints.get("identifier_value"),
     }
@@ -254,7 +272,6 @@ def merge_html_metadata(
     for key in (
         "title",
         "journal_title",
-        "published",
         "landing_page_url",
         "doi",
         "article_type",
@@ -264,6 +281,12 @@ def merge_html_metadata(
         merged[key] = (
             normalize_text(str(base.get(key) or html_metadata.get(key) or "")) or None
         )
+    merged["publication_dates"] = normalize_publication_dates(
+        [
+            *(base.get("publication_dates") or []),
+            *(html_metadata.get("publication_dates") or []),
+        ]
+    )
     merged["abstract"] = (
         normalize_text(str(html_metadata.get("abstract") or base.get("abstract") or ""))
         or None

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, field
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
-from typing import Any, Literal
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
 
 from filelock import FileLock
 from platformdirs import user_runtime_path
@@ -18,13 +18,14 @@ from platformdirs import user_runtime_path
 from .config import APP_NAME
 from .extraction.html.assets.dom import preview_dimensions_are_acceptable
 from .models import ArticleModel, AssetProfile, AssetQualitySummary
+from .publication_dates import citation_date
 from .reason_codes import PDF_FALLBACK
-from .tracing import download_marker
+from .tracing import TraceEvent, download_event, extend_trace
 from .utils import (
     _extract_year,
     build_output_path,
-    extension_from_content_type,
     extend_unique,
+    extension_from_content_type,
     format_paper_stem,
     normalize_text,
     provider_display_name,
@@ -339,7 +340,7 @@ class ArtifactStore:
         content: Any,
         doi: str | None,
         metadata: Mapping[str, Any],
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[TraceEvent]]:
         if content is None or not content.needs_local_copy:
             return [], []
         provider_slug = (
@@ -350,7 +351,7 @@ class ArtifactStore:
         if self.download_dir is None:
             return [
                 f"{provider_label} official PDF/binary was not written to disk because artifact mode is none."
-            ], [download_marker(provider_slug, "skipped")]
+            ], [download_event(provider_slug, "skipped")]
         if not self.policy.allows_provider_payload(content):
             return [], []
         naming_metadata = _payload_naming_metadata(content, metadata)
@@ -361,16 +362,16 @@ class ArtifactStore:
             content.content_type,
             content.source_url,
             authors=naming_metadata.get("authors") or None,
-            year=_extract_year(safe_text(naming_metadata.get("published")) or None),
+            year=_extract_year(citation_date(naming_metadata.get("publication_dates"))),
         )
         if output_path is not None:
             saved_path = self.write_bytes_file(output_path, content.body)
             return [
                 f"{provider_label} official full text was downloaded as PDF/binary to {saved_path}."
-            ], [download_marker(provider_slug, "saved")]
+            ], [download_event(provider_slug, "saved")]
         return [
             f"{provider_label} official full text was available only as PDF/binary and could not be written to disk."
-        ], [download_marker(f"{provider_slug}_save_failed")]
+        ], [download_event(f"{provider_slug}_save_failed")]
 
     def provider_html_output_path(
         self,
@@ -401,7 +402,7 @@ class ArtifactStore:
 
         article_slug = format_paper_stem(
             metadata.get("authors") or None,
-            _extract_year(safe_text(metadata.get("published")) or None),
+            _extract_year(citation_date(metadata.get("publication_dates"))),
             safe_text(metadata.get("title")) or None,
             doi=doi,
         )
@@ -416,7 +417,7 @@ class ArtifactStore:
         content: Any,
         doi: str | None,
         metadata: Mapping[str, Any],
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[TraceEvent]]:
         output_path = self.provider_html_output_path(
             provider_name,
             content=content,
@@ -427,7 +428,7 @@ class ArtifactStore:
             return [], []
         self.write_bytes_file(output_path, content.body)
         return [], [
-            download_marker(f"{normalize_text(provider_name).lower()}_html", "saved")
+            download_event(f"{normalize_text(provider_name).lower()}_html", "saved")
         ]
 
     def apply_provider_artifacts(
@@ -437,30 +438,28 @@ class ArtifactStore:
         artifacts: Any,
         asset_profile: AssetProfile,
         warnings: list[str],
-        source_trail: list[str],
+        events: list[TraceEvent],
     ) -> None:
         if self.asset_download_dir is None:
             return
         if asset_profile == "none":
-            extend_unique(
-                source_trail,
-                [download_marker(f"{provider_name}_assets_skipped_profile_none")],
+            extend_trace(
+                events,
+                [download_event(f"{provider_name}_assets_skipped_profile_none")],
             )
             return
-        skip_trace_markers = [
-            event.marker() for event in artifacts.skip_trace if event.marker()
-        ]
+        skip_trace_events = artifacts.skip_trace
         if artifacts.skip_warning:
             extend_unique(warnings, [artifacts.skip_warning])
-        if skip_trace_markers:
-            extend_unique(source_trail, skip_trace_markers)
+        if skip_trace_events:
+            extend_trace(events, skip_trace_events)
         if artifacts.skip_warning or artifacts.text_only:
             return
         if artifacts.assets:
-            extend_unique(
-                source_trail,
+            extend_trace(
+                events,
                 [
-                    download_marker(
+                    download_event(
                         f"{provider_name}_assets_saved_profile_{asset_profile}"
                     )
                 ],
@@ -475,9 +474,9 @@ class ArtifactStore:
             )
             preview_fallback_count = len(preview_assets) - preview_accepted_count
             if preview_accepted_count:
-                extend_unique(
-                    source_trail,
-                    [download_marker(f"{provider_name}_assets_preview", "accepted")],
+                extend_trace(
+                    events,
+                    [download_event(f"{provider_name}_assets_preview", "accepted")],
                 )
             if preview_fallback_count:
                 extend_unique(
@@ -489,9 +488,9 @@ class ArtifactStore:
                         )
                     ],
                 )
-                extend_unique(
-                    source_trail,
-                    [download_marker(f"{provider_name}_assets_preview_fallback")],
+                extend_trace(
+                    events,
+                    [download_event(f"{provider_name}_assets_preview_fallback")],
                 )
         if artifacts.asset_failures:
             asset_failure_message = (
@@ -503,9 +502,7 @@ class ArtifactStore:
                 warnings,
                 [f"{asset_failure_message}({len(artifacts.asset_failures)} failed)."],
             )
-            extend_unique(
-                source_trail, [download_marker(f"{provider_name}_asset_failures")]
-            )
+            extend_trace(events, [download_event(f"{provider_name}_asset_failures")])
 
     def audit_article_assets(
         self,

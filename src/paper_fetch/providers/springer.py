@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from ..quality.access_boundary import propagate_paywall, raise_for_paywall
-
-from dataclasses import dataclass, replace
 import math
 import re
 import urllib.parse
-from pathlib import Path
-from typing import Any, cast
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from time import perf_counter
+from typing import Any, cast
+
+from bs4 import BeautifulSoup, Tag
 
 from ..common_patterns import (
     EXTENDED_DATA_TABLE_PREFIX_PATTERN,
@@ -18,44 +19,83 @@ from ..common_patterns import (
     table_label_prefix_for_match,
 )
 from ..config import build_publisher_user_agent
-from ..extraction.html.availability_policy import AvailabilityPolicy
-from ..extraction.html.landing import (
-    LandingHtmlFetchResult,
-    build_landing_html_result,
-    fetch_landing_html,
-)
+from ..extraction.html.assets import html_asset_identity_key
 from ..extraction.html.assets.requester import (
     build_cookie_seeded_opener,
     request_with_opener,
 )
-from ..extraction.html.parsing import choose_parser
-from ..extraction.html.signals import summarize_html
+from ..extraction.html.availability_policy import AvailabilityPolicy
 from ..extraction.html.figure_links import rewrite_inline_figure_links
+from ..extraction.html.landing import (
+    LandingHtmlFetchResult,
+    fetch_landing_response,
+    landing_response_url,
+)
+from ..extraction.html.parsing import choose_parser
+from ..extraction.html.provider_rules import (
+    SPRINGER_NATURE_CHROME_ATTR_TOKENS,
+    SPRINGER_NATURE_CHROME_SECTION_HEADINGS,
+    SPRINGER_NATURE_DISPLAY_FORMULA_SELECTORS,
+    SPRINGER_NATURE_FORMULA_CONTAINER_TOKENS,
+    SPRINGER_NATURE_LICENSE_LINK_HOSTS,
+    SPRINGER_NATURE_LICENSE_LINK_PATH_PREFIXES,
+    SPRINGER_NATURE_LICENSE_WORD_LIMIT,
+    SPRINGER_NATURE_MARKDOWN_PROMO_TOKENS,
+    SPRINGER_NATURE_SUPPLEMENTARY_TEXT_TOKENS,
+    ProviderAssetRules,
+    ProviderCleanupRules,
+    ProviderFormulaRules,
+    ProviderHeadingRules,
+    ProviderHtmlRules,
+)
+from ..extraction.html.signals import summarize_html
 from ..extraction.html.tables import (
     inject_inline_table_blocks,
     render_table_markdown,
     table_placeholder,
 )
+from ..failure import FailureDiagnostics
 from ..http import (
     DEFAULT_FULLTEXT_TIMEOUT_SECONDS,
-    HttpTransport,
     PDF_MIME_TYPE,
+    HttpTransport,
     RequestFailure,
 )
 from ..markdown.images import render_markdown_image
 from ..metadata.types import ProviderMetadata
 from ..models import AssetProfile, article_from_markdown, metadata_only_article
-from ..failure import FailureDiagnostics
 from ..page_diagnostics import PageDiagnosticRequest, capture_page_diagnostic
-from ..publisher_identity import normalize_doi
-from ..provider_contracts import PdfSourcePathTemplate, ProviderRouteSpec, ProviderSpec
+from ..publisher_identity import normalize_doi, validate_extracted_identity
+from ..quality.access_boundary import propagate_paywall, raise_for_paywall
+from ..quality.html_availability import (
+    HtmlQualityAssessor,
+    availability_failure_message,
+)
+from ..quality.html_signals import SPRINGER_AVAILABILITY_OVERRIDES
+from ..reason_codes import (
+    ABSTRACT_ONLY,
+    AWS_WAF_CHALLENGE,
+    CLOUDFLARE_CHALLENGE,
+    ERROR,
+    FULLTEXT,
+    IDENTITY_MISMATCH,
+    NO_ACCESS,
+    NO_RESULT,
+    NOT_SUPPORTED,
+    OK,
+    PDF_FALLBACK,
+    PUBLISHER_ACCESS_DENIED,
+    PUBLISHER_PAYWALL,
+    REDIRECTED_TO_ABSTRACT,
+)
 from ..runtime import RuntimeContext
 from ..tracing import (
     TraceContext,
-    download_marker,
-    fulltext_marker,
+    TraceEvent,
+    download_event,
+    extend_trace,
+    fulltext_event,
     merge_trace,
-    trace_from_markers,
     trace_event,
 )
 from ..utils import (
@@ -66,13 +106,13 @@ from ..utils import (
     normalize_text,
 )
 from . import _springer_assets, _springer_authors, _springer_dom, _springer_markdown
-
-from ..extraction.html.assets import html_asset_identity_key
 from ._asset_retry import (
     AssetRetryPolicy,
     is_retryable_asset_failure,
     merge_asset_retry_results,
 )
+from ._definitions import PROVIDER_DEFINITIONS
+from ._payloads import build_provider_payload
 from ._pdf_candidates import build_springer_pdf_candidates
 from ._pdf_common import (
     pdf_asset_output_dir,
@@ -81,51 +121,14 @@ from ._pdf_common import (
     pdf_fetch_result_warnings,
 )
 from ._pdf_fallback import PdfFallbackStrategy, PdfFetchFailure, fetch_pdf_over_http
-from ._payloads import build_provider_payload
+from ._registry import ProviderBundle
 from ._springer_dom import promote_springer_media_url_to_full_size
 from ._waterfall import (
     DEFAULT_WATERFALL_CONTINUE_CODES,
-    ProviderWaterfallStep,
     ProviderWaterfallState,
+    ProviderWaterfallStep,
     run_provider_waterfall,
 )
-from ..reason_codes import (
-    ABSTRACT_ONLY,
-    AWS_WAF_CHALLENGE,
-    CLOUDFLARE_CHALLENGE,
-    ERROR,
-    FULLTEXT,
-    NO_ACCESS,
-    NO_RESULT,
-    NOT_SUPPORTED,
-    OK,
-    PDF_FALLBACK,
-    PUBLISHER_ACCESS_DENIED,
-    PUBLISHER_PAYWALL,
-    REDIRECTED_TO_ABSTRACT,
-)
-from ..quality.html_availability import (
-    HtmlQualityAssessor,
-    availability_failure_message,
-)
-from ..quality.html_signals import SPRINGER_AVAILABILITY_OVERRIDES
-from ..extraction.html.provider_rules import (
-    ProviderAssetRules,
-    ProviderCleanupRules,
-    ProviderFormulaRules,
-    ProviderHeadingRules,
-    ProviderHtmlRules,
-    SPRINGER_NATURE_CHROME_ATTR_TOKENS,
-    SPRINGER_NATURE_CHROME_SECTION_HEADINGS,
-    SPRINGER_NATURE_DISPLAY_FORMULA_SELECTORS,
-    SPRINGER_NATURE_FORMULA_CONTAINER_TOKENS,
-    SPRINGER_NATURE_LICENSE_LINK_HOSTS,
-    SPRINGER_NATURE_LICENSE_LINK_PATH_PREFIXES,
-    SPRINGER_NATURE_LICENSE_WORD_LIMIT,
-    SPRINGER_NATURE_MARKDOWN_PROMO_TOKENS,
-    SPRINGER_NATURE_SUPPLEMENTARY_TEXT_TOKENS,
-)
-from ._registry import ProviderBundle
 from .base import (
     PreparedFetchResultPayload,
     ProviderArtifacts,
@@ -140,7 +143,7 @@ from .base import (
     summarize_capability_status,
 )
 
-from bs4 import BeautifulSoup, Tag
+_PROVIDER_DEFINITION = PROVIDER_DEFINITIONS["springer"]
 
 MARKDOWN_TEXT_KEY = "markdown_text"
 SPRINGER_FETCH_RESULT_WARNINGS_KEY = "springer_fetch_result_warnings"
@@ -199,6 +202,8 @@ class SpringerHtmlAttempt:
     asset_body_html: str = ""
     asset_supplementary_html: str = ""
     asset_source_data_html: str = ""
+    identity_evidence: dict[str, str | None] = field(default_factory=dict)
+    trace: list[TraceEvent] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -299,6 +304,7 @@ def _springer_extraction_diagnostics_payload(
 ) -> dict[str, Any]:
     return {
         "site_family": attempt.site_family,
+        "identity_evidence": attempt.identity_evidence,
         "route_profile": {
             "provider": "springer",
             "site_family": attempt.site_family,
@@ -380,11 +386,11 @@ def _cached_springer_scoped_assets(
 def _springer_html_payload_from_attempt(
     attempt: SpringerHtmlAttempt,
     *,
-    trace_markers: list[str],
+    trace_events: list[TraceEvent],
     reason: str,
     extracted_assets: list[dict[str, Any]] | None = None,
 ) -> RawFulltextPayload:
-    content_type = attempt.response.get("headers", {}).get("content-type", "text/html")
+    content_type = _springer_response_content_type(attempt.response) or "text/html"
     return build_provider_payload(
         provider="springer",
         route_kind="html",
@@ -398,7 +404,7 @@ def _springer_html_payload_from_attempt(
         reason=reason,
         extracted_assets=extracted_assets,
         warnings=list(attempt.warnings),
-        trace_markers=trace_markers,
+        trace_events=[*attempt.trace, *trace_events],
         needs_local_copy=False,
     )
 
@@ -467,9 +473,9 @@ def _springer_fallback_attempt(
 def _finalize_springer_abstract_only_article(
     article, *, warnings: list[str] | None = None
 ):
-    extend_unique(
-        article.quality.source_trail,
-        [fulltext_marker("springer", ABSTRACT_ONLY)],
+    extend_trace(
+        article.trace,
+        [fulltext_event("springer", ABSTRACT_ONLY)],
     )
     extend_unique(article.quality.warnings, list(warnings or []))
     return article
@@ -554,6 +560,35 @@ def _springer_response_content_type(response: Mapping[str, Any]) -> str:
         return ""
     return normalize_text(
         str(headers.get("content-type") or headers.get("Content-Type") or "")
+    )
+
+
+def _decoded_springer_html(
+    context: RuntimeContext, body: bytes, source_url: str, content_type: str
+) -> str:
+    key = context.build_parse_cache_key(
+        provider="springer",
+        role="decoded_html",
+        source=source_url,
+        body=body,
+        parser="decode_html",
+        config={"content_type": content_type},
+    )
+    return context.get_or_set_parse_cache(
+        key, lambda: _springer_dom.decode_html(body, content_type=content_type)
+    )
+
+
+def _springer_html_timing(component: str, started: float, outcome: str) -> TraceEvent:
+    return trace_event(
+        "fulltext",
+        component,
+        outcome,
+        context=TraceContext(
+            provider="springer",
+            route="direct_html",
+            duration_ms=round((perf_counter() - started) * 1000, 3),
+        ),
     )
 
 
@@ -712,13 +747,54 @@ class SpringerClient(ProviderClient):
         landing_url: str,
         *,
         context: RuntimeContext,
+        trace: list[TraceEvent] | None = None,
     ) -> LandingHtmlFetchResult:
+        started = perf_counter()
+        try:
+            response, final_url = self._fetch_html_response(
+                landing_url, context=context
+            )
+        except ProviderFailure as exc:
+            raise exc.with_updates(
+                trace=merge_trace(
+                    exc.trace,
+                    [_springer_html_timing("springer_html_http", started, "fail")],
+                )
+            ) from exc
+        if trace is not None:
+            trace.append(_springer_html_timing("springer_html_http", started, "ok"))
+
+        started = perf_counter()
+        html_text = _decoded_springer_html(
+            context,
+            response["body"],
+            final_url,
+            _springer_response_content_type(response) or "text/html",
+        )
+        metadata = _springer_dom.parse_html_metadata(html_text, final_url)
+        if trace is not None:
+            trace.append(_springer_html_timing("springer_html_parse", started, "ok"))
+        return LandingHtmlFetchResult(
+            response=response,
+            final_url=final_url,
+            html_text=html_text,
+            metadata=metadata,
+            status_code=int(response.get("status_code") or 0),
+            headers=response.get("headers") or {},
+        )
+
+    def _fetch_html_response(
+        self,
+        landing_url: str,
+        *,
+        context: RuntimeContext,
+    ) -> tuple[Mapping[str, Any], str]:
         context.initialize_deadline(DEFAULT_FULLTEXT_TIMEOUT_SECONDS)
         # Production constructs the concrete transport. Test/plugin transports
         # subclass it to retain the existing deterministic request seam.
         if type(self.transport) is not HttpTransport:
             try:
-                return fetch_landing_html(
+                response, request_url = fetch_landing_response(
                     landing_url,
                     transport=self.transport,
                     headers=self._headers(),
@@ -733,16 +809,15 @@ class SpringerClient(ProviderClient):
                         ),
                     ),
                     max_redirects=5,
-                    metadata_parser=_springer_dom.parse_html_metadata,
                     retry_on_transient=True,
                 )
+                return response, landing_response_url(response, request_url)
             except RequestFailure as exc:
                 _raise_for_springer_paywall(
                     exc.body, source_url=str(exc.url or landing_url), provider=self.name
                 )
                 raise map_request_failure(exc) from exc
         try:
-            last_result: LandingHtmlFetchResult | None = None
             for attempt in range(2):
                 timeout = max(
                     1,
@@ -769,26 +844,21 @@ class SpringerClient(ProviderClient):
                     failure_label="Springer landing page",
                     cancel_check=context.cancel_check,
                 )
-                last_result = build_landing_html_result(
-                    response,
-                    current_url=landing_url,
-                    decoder=_springer_dom.decode_html,
-                    metadata_parser=_springer_dom.parse_html_metadata,
-                )
+                final_url = landing_response_url(response, landing_url)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(final_url).query)
+                if attempt == 1 or "cookies_not_supported" not in query.get(
+                    "error", []
+                ):
+                    return response, final_url
                 _raise_for_springer_paywall(
-                    last_result.html_text,
-                    source_url=last_result.final_url,
+                    _springer_dom.decode_html(
+                        response["body"],
+                        content_type=_springer_response_content_type(response),
+                    ),
+                    source_url=final_url,
                     provider=self.name,
                 )
-                query = urllib.parse.parse_qs(
-                    urllib.parse.urlsplit(last_result.final_url).query
-                )
-                if "cookies_not_supported" not in query.get("error", []):
-                    return last_result
-                if attempt == 1:
-                    return last_result
-            assert last_result is not None
-            return last_result
+            raise AssertionError("Springer landing retry did not return a response.")
         except TimeoutError as exc:
             raise ProviderFailure(
                 ERROR,
@@ -799,18 +869,6 @@ class SpringerClient(ProviderClient):
                 exc.body, source_url=str(exc.url or landing_url), provider=self.name
             )
             raise map_request_failure(exc) from exc
-
-    def _fetch_html_response(
-        self,
-        landing_url: str,
-        *,
-        context: RuntimeContext,
-    ) -> tuple[dict[str, Any], str]:
-        landing_fetch = self._fetch_html_landing(
-            landing_url,
-            context=context,
-        )
-        return dict(landing_fetch.response), landing_fetch.final_url
 
     def _render_table_page_markdown(
         self,
@@ -861,7 +919,13 @@ class SpringerClient(ProviderClient):
             response["body"],
             content_type=_springer_response_content_type(response),
         )
+        _raise_for_springer_paywall(
+            table_html, source_url=response_url, provider=self.name
+        )
         soup = BeautifulSoup(table_html, choose_parser())
+        from ..extraction.html.object_links import prepare_retained_object_links
+
+        prepare_retained_object_links(soup, response_url)
         table = soup.select_one(".c-article-table-container table, table")
         if isinstance(table, Tag):
             container = table.find_parent("figure")
@@ -1078,21 +1142,40 @@ class SpringerClient(ProviderClient):
             )
             or f"https://doi.org/{urllib.parse.quote(normalized_doi, safe='')}"
         )
-        response, response_url = self._fetch_html_response(
-            landing_url,
-            context=context,
-        )
-        html_text = _springer_dom.decode_html(
-            response["body"],
-            content_type=_springer_response_content_type(response),
-        )
-        _raise_for_springer_paywall(
-            html_text,
-            metadata={**metadata, "doi": normalized_doi},
-            source_url=response_url,
-            provider=self.name,
-        )
-        html_metadata = _springer_dom.parse_html_metadata(html_text, response_url)
+        trace: list[TraceEvent] = []
+        landing = self._fetch_html_landing(landing_url, context=context, trace=trace)
+        response = landing.response
+        response_url = landing.final_url
+        html_text = landing.html_text
+        html_metadata = landing.metadata
+        evidence = {
+            "doi": html_metadata.get("doi"),
+            "title": html_metadata.get("title"),
+        }
+        expected_identity = {**metadata, "doi": normalized_doi}
+        identity = validate_extracted_identity(expected_identity, None, evidence)
+        if identity.mismatch:
+            raise ProviderFailure(
+                IDENTITY_MISMATCH,
+                identity.reason or "Springer HTML response identity mismatch.",
+                diagnostics=FailureDiagnostics(
+                    details={"identity": identity.to_dict()}
+                ),
+                trace=[
+                    *trace,
+                    trace_event("identity", self.name, "fail", code=IDENTITY_MISMATCH),
+                ],
+            )
+        access_html = _springer_dom.access_check_html(html_text)
+        try:
+            raise_for_paywall(
+                access_html,
+                metadata=expected_identity,
+                source_url=response_url,
+                provider=self.name,
+            )
+        except ProviderFailure as exc:
+            raise exc.with_updates(trace=merge_trace(trace, exc.trace)) from exc
         merged_metadata = _springer_dom.merge_html_metadata(metadata, html_metadata)
         if not merged_metadata.get("doi"):
             merged_metadata["doi"] = normalized_doi
@@ -1104,6 +1187,7 @@ class SpringerClient(ProviderClient):
                 asset_profile=asset_profile,
             )
         )
+        started = perf_counter()
         extraction_payload = _cached_springer_html_payload(
             context,
             prepared_html,
@@ -1142,7 +1226,7 @@ class SpringerClient(ProviderClient):
         diagnostics = HtmlQualityAssessor(self.name).assess(
             markdown_text,
             merged_metadata,
-            html_text=_springer_dom.access_check_html(html_text),
+            html_text=access_html,
             title=str(merged_metadata.get("title") or ""),
             requested_url=landing_url,
             final_url=response_url,
@@ -1157,6 +1241,7 @@ class SpringerClient(ProviderClient):
                 content_kind="abstract_only",
                 strong_positive_signals=[],
             )
+        trace.append(_springer_html_timing("springer_html_extract", started, "ok"))
         return SpringerHtmlAttempt(
             normalized_doi=normalized_doi,
             landing_url=landing_url,
@@ -1179,6 +1264,8 @@ class SpringerClient(ProviderClient):
             asset_body_html=asset_body_html,
             asset_supplementary_html=asset_supplementary_html,
             asset_source_data_html=asset_source_data_html,
+            identity_evidence=evidence,
+            trace=trace,
         )
 
     def _fetch_pdf_payload_from_html_attempt(
@@ -1248,9 +1335,9 @@ class SpringerClient(ProviderClient):
                 *pdf_fetch_result_warnings(pdf_result),
                 "Full text was extracted from PDF fallback after the Springer HTML path was not usable.",
             ],
-            trace_markers=[
-                fulltext_marker("springer", "fail", route="html"),
-                fulltext_marker("springer", "ok", route=PDF_FALLBACK),
+            trace_events=[
+                fulltext_event("springer", "fail", route="html"),
+                fulltext_event("springer", "ok", route=PDF_FALLBACK),
             ],
         )
 
@@ -1278,9 +1365,11 @@ class SpringerClient(ProviderClient):
             asset_profile=asset_profile,
         )
         if not article_assets:
-            html_text = _springer_dom.decode_html(
-                raw_payload.body,
-                content_type=raw_payload.content_type,
+            html_text = _decoded_springer_html(
+                context,
+                content.body,
+                content.source_url,
+                content.content_type,
             )
             title = normalize_text(
                 str(
@@ -1292,20 +1381,20 @@ class SpringerClient(ProviderClient):
             asset_body_html, asset_supplementary_html = (
                 _springer_assets.extract_asset_html_scopes(
                     html_text,
-                    raw_payload.source_url,
+                    raw_payload.content.source_url,
                     title=title or None,
                 )
             )
             asset_source_data_html = _springer_assets.extract_source_data_html_scope(
                 html_text,
-                raw_payload.source_url,
+                raw_payload.content.source_url,
                 title=title or None,
             )
             article_assets = _filter_springer_assets_for_profile(
                 _cached_springer_scoped_assets(
                     context,
                     asset_body_html,
-                    raw_payload.source_url,
+                    raw_payload.content.source_url,
                     asset_profile="all",
                     supplementary_html_text=asset_supplementary_html,
                     source_data_html_text=asset_source_data_html,
@@ -1317,14 +1406,14 @@ class SpringerClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_id = (
             normalize_doi(str((merged_metadata or {}).get("doi") or doi or ""))
             or normalize_doi(doi)
             or normalize_doi(str(metadata.get("doi") or ""))
             or normalize_text(str(metadata.get("title") or ""))
-            or raw_payload.source_url
+            or raw_payload.content.source_url
         )
         return _springer_assets.download_assets_for_springer(
             self.transport,
@@ -1394,7 +1483,7 @@ class SpringerClient(ProviderClient):
                 )
                 return _springer_html_payload_from_attempt(
                     attempt,
-                    trace_markers=[fulltext_marker("springer", "ok", route="html")],
+                    trace_events=[fulltext_event("springer", "ok", route="html")],
                     reason="Downloaded full text from the Springer landing page HTML.",
                     extracted_assets=extracted_assets,
                 )
@@ -1402,6 +1491,7 @@ class SpringerClient(ProviderClient):
                 _springer_html_failure_code(attempt.diagnostics.reason),
                 availability_failure_message(attempt.diagnostics),
                 warnings=attempt.warnings,
+                trace=attempt.trace,
                 diagnostics=self._html_failure_diagnostics(
                     attempt,
                     context=runtime_context,
@@ -1450,7 +1540,7 @@ class SpringerClient(ProviderClient):
                     label="html",
                     route_name="direct_html",
                     run=run_html,
-                    failure_marker=fulltext_marker("springer", "fail", route="html"),
+                    failure_event=fulltext_event("springer", "fail", route="html"),
                     failure_warning=lambda failure, _state: (
                         _springer_html_unusable_warning(failure)
                     ),
@@ -1459,8 +1549,8 @@ class SpringerClient(ProviderClient):
                     label="pdf",
                     route_name="direct_pdf",
                     run=run_pdf,
-                    success_markers=(
-                        fulltext_marker("springer", "ok", route=PDF_FALLBACK),
+                    success_events=(
+                        fulltext_event("springer", "ok", route=PDF_FALLBACK),
                     ),
                 ),
             ],
@@ -1541,7 +1631,7 @@ class SpringerClient(ProviderClient):
                 )
                 html_payload = _springer_html_payload_from_attempt(
                     attempt,
-                    trace_markers=[fulltext_marker("springer", "ok", route="html")],
+                    trace_events=[fulltext_event("springer", "ok", route="html")],
                     reason="Downloaded full text from the Springer landing page HTML.",
                     extracted_assets=extracted_assets,
                 )
@@ -1554,7 +1644,7 @@ class SpringerClient(ProviderClient):
                     return html_payload
                 fallback_payload = _springer_html_payload_from_attempt(
                     attempt,
-                    trace_markers=[fulltext_marker("springer", "fail", route="html")],
+                    trace_events=[fulltext_event("springer", "fail", route="html")],
                     reason=_springer_accepted_html_not_fulltext_message(
                         provisional_article.quality.content_kind
                     ),
@@ -1572,6 +1662,7 @@ class SpringerClient(ProviderClient):
                         provisional_article.quality.content_kind
                     ),
                     warnings=attempt.warnings,
+                    trace=attempt.trace,
                     diagnostics=self._html_failure_diagnostics(
                         attempt,
                         context=context,
@@ -1584,7 +1675,7 @@ class SpringerClient(ProviderClient):
             if failure_code != NO_ACCESS:
                 provisional_payload = _springer_html_payload_from_attempt(
                     attempt,
-                    trace_markers=[fulltext_marker("springer", "fail", route="html")],
+                    trace_events=[fulltext_event("springer", "fail", route="html")],
                     reason="Springer HTML route only exposed abstract-level content after markdown extraction.",
                 )
                 attempt_context["provisional_payload"] = provisional_payload
@@ -1597,6 +1688,7 @@ class SpringerClient(ProviderClient):
                 failure_code,
                 availability_failure_message(attempt.diagnostics),
                 warnings=attempt.warnings,
+                trace=attempt.trace,
                 diagnostics=self._html_failure_diagnostics(
                     attempt,
                     context=context,
@@ -1619,11 +1711,9 @@ class SpringerClient(ProviderClient):
                         label="html",
                         route_name="direct_html",
                         run=run_html,
-                        failure_marker=fulltext_marker(
-                            "springer", "fail", route="html"
-                        ),
-                        success_markers=(
-                            fulltext_marker("springer", "ok", route="html"),
+                        failure_event=fulltext_event("springer", "fail", route="html"),
+                        success_events=(
+                            fulltext_event("springer", "ok", route="html"),
                         ),
                         continue_codes=DEFAULT_WATERFALL_CONTINUE_CODES,
                     ),
@@ -1639,7 +1729,7 @@ class SpringerClient(ProviderClient):
             propagate_paywall(exc)
             html_failure = exc
 
-        details = html_failure.details
+        details = html_failure.diagnostics.details
         html_failure_event = trace_event(
             "fulltext",
             "springer_html",
@@ -1649,7 +1739,7 @@ class SpringerClient(ProviderClient):
             context=TraceContext(
                 provider="springer",
                 route="html",
-                http_status=html_failure.http_status,
+                http_status=html_failure.diagnostics.http_status,
                 target=details.get("diagnostic_path"),
             ),
         )
@@ -1661,12 +1751,22 @@ class SpringerClient(ProviderClient):
                 http_status=html_failure_event.http_status,
                 target=html_failure_event.target,
             )
-            if event.marker() == html_failure_event.marker()
+            if (event.stage, event.component, event.outcome)
+            == (
+                html_failure_event.stage,
+                html_failure_event.component,
+                html_failure_event.outcome,
+            )
             else event
             for event in html_failure.trace
         ]
         if not any(
-            event.marker() == html_failure_event.marker()
+            (event.stage, event.component, event.outcome)
+            == (
+                html_failure_event.stage,
+                html_failure_event.component,
+                html_failure_event.outcome,
+            )
             for event in html_failure.trace
         ):
             html_failure.trace.append(html_failure_event)
@@ -1771,12 +1871,10 @@ class SpringerClient(ProviderClient):
                 retry_after_seconds=failure.retry_after_seconds,
                 missing_env=failure.missing_env,
                 warnings=state.warnings,
-                source_trail=state.source_trail,
+                trace=state.events,
             )
 
-        html_source_trail = list(html_failure.source_trail)
-        if fulltext_marker("springer", "fail", route="html") not in html_source_trail:
-            html_source_trail.append(fulltext_marker("springer", "fail", route="html"))
+        html_events = list(html_failure.trace)
 
         try:
             recovered_payload = run_provider_waterfall(
@@ -1785,8 +1883,8 @@ class SpringerClient(ProviderClient):
                         label="pdf",
                         route_name="direct_pdf",
                         run=run_pdf,
-                        success_markers=(
-                            fulltext_marker("springer", "ok", route=PDF_FALLBACK),
+                        success_events=(
+                            fulltext_event("springer", "ok", route=PDF_FALLBACK),
                         ),
                     ),
                 ],
@@ -1795,7 +1893,7 @@ class SpringerClient(ProviderClient):
                 context=context,
                 client=self,
                 initial_warnings=warnings,
-                initial_source_trail=html_source_trail,
+                initial_events=html_events,
                 final_failure_factory=final_pdf_failure,
             )
         except ProviderFailure as exc:
@@ -1824,9 +1922,7 @@ class SpringerClient(ProviderClient):
                     result_trace=merge_trace(
                         prepared.raw_payload.trace,
                         exc.trace,
-                        trace_from_markers(
-                            [fulltext_marker("springer", ABSTRACT_ONLY)]
-                        ),
+                        [fulltext_event("springer", ABSTRACT_ONLY)],
                     ),
                 )
             raise combine_provider_failures(
@@ -1838,12 +1934,12 @@ class SpringerClient(ProviderClient):
             [
                 event
                 for event in recovered_payload.trace
-                if event.marker() not in {item.marker() for item in html_failure.trace}
+                if event not in html_failure.trace
             ],
         )
         if recovered_payload.content is not None:
             recovered_payload.content.diagnostics["html_failure"] = dict(
-                html_failure.details
+                html_failure.diagnostics.details
             )
         return PreparedFetchResultPayload(raw_payload=recovered_payload)
 
@@ -1878,7 +1974,7 @@ class SpringerClient(ProviderClient):
         merged_metadata = (
             content.merged_metadata
             if content is not None
-            else raw_payload.merged_metadata
+            else raw_payload.content.merged_metadata
         )
         article_metadata = (
             merged_metadata if isinstance(merged_metadata, Mapping) else metadata
@@ -1892,8 +1988,7 @@ class SpringerClient(ProviderClient):
         ).lower()
         warnings = list(raw_payload.warnings)
         trace = list(
-            raw_payload.trace
-            or trace_from_markers([fulltext_marker("springer", "ok", route="html")])
+            raw_payload.trace or [fulltext_event("springer", "ok", route="html")]
         )
         extracted_assets = list(content.extracted_assets if content is not None else [])
         assets = merge_asset_retry_results(
@@ -1906,13 +2001,18 @@ class SpringerClient(ProviderClient):
         )
         if (
             not isinstance(extraction_payload, Mapping)
-            and "html" in normalize_text(raw_payload.content_type).lower()
+            and "html" in normalize_text(raw_payload.content.content_type).lower()
         ):
-            html_text = bytes(raw_payload.body or b"").decode("utf-8", errors="replace")
+            html_text = _decoded_springer_html(
+                context,
+                content.body,
+                content.source_url,
+                content.content_type,
+            )
             extraction_payload = _cached_springer_html_payload(
                 context,
                 html_text,
-                raw_payload.source_url,
+                raw_payload.content.source_url,
                 title=str(article_metadata.get("title") or metadata.get("title") or "")
                 or None,
             )
@@ -1952,9 +2052,14 @@ class SpringerClient(ProviderClient):
         )
         if (
             not extracted_authors
-            and "html" in normalize_text(raw_payload.content_type).lower()
+            and "html" in normalize_text(raw_payload.content.content_type).lower()
         ):
-            html_text = bytes(raw_payload.body or b"").decode("utf-8", errors="replace")
+            html_text = _decoded_springer_html(
+                context,
+                content.body,
+                content.source_url,
+                content.content_type,
+            )
             extracted_authors = _springer_authors.extract_authors(html_text)
         if extracted_authors:
             existing_authors = [
@@ -2042,9 +2147,7 @@ class SpringerClient(ProviderClient):
             asset_failures=list(artifacts.asset_failures),
             allow_related_assets=False,
             text_only=not pdf_assets,
-            skip_trace=trace_from_markers(
-                [download_marker("springer_assets_skipped_text_only")]
-            )
+            skip_trace=[download_event("springer_assets_skipped_text_only")]
             if not pdf_assets
             else [],
         )
@@ -2052,63 +2155,11 @@ class SpringerClient(ProviderClient):
 
 PROVIDER_BUNDLE = ProviderBundle(
     client_factory=SpringerClient,
-    catalog=ProviderSpec(
-        name="springer",
-        display_name="Springer",
-        official=True,
-        domains=(
-            "springer.com",
-            "springernature.com",
-            "nature.com",
-            "biomedcentral.com",
-        ),
-        doi_prefixes=("10.1038/", "10.1007/", "10.1186/"),
-        publisher_aliases=(
-            "springer",
-            "springer nature",
-            "springer science and business media llc",
-        ),
-        asset_default="body",
-        probe_capability="routing_signal",
-        provider_managed_abstract_only=True,
-        status_order=2,
-        base_domains=("link.springer.com",),
-        pdf_path_templates=("/content/pdf/{doi_quoted}.pdf",),
-        pdf_source_path_templates=(
-            PdfSourcePathTemplate(
-                domain="nature.com",
-                path_prefix="/articles/",
-                path_template="{source_path}.pdf",
-            ),
-        ),
-        persist_provider_html=True,
-        xml_root_tags=("article",),
-        xml_file_tokens=("springer", "nature", "10.1038", "10.1007", "10.1186"),
-        routes=(
-            ProviderRouteSpec(name="metadata", kind="metadata"),
-            ProviderRouteSpec(
-                name="direct_html",
-                kind="html",
-                concurrency=2,
-            ),
-            ProviderRouteSpec(
-                name="direct_pdf",
-                kind="pdf",
-                requires_pdf_conversion=True,
-                concurrency=2,
-            ),
-            ProviderRouteSpec(
-                name="assets",
-                kind="assets",
-                concurrency=2,
-                asset_scope="body",
-            ),
-        ),
-    ),
+    catalog=_PROVIDER_DEFINITION.catalog,
     html_rules=ProviderHtmlRules(
-        name="springer_nature",
-        aliases=("springer", "nature"),
-        noise_profile="springer_nature",
+        name=_PROVIDER_DEFINITION.rules_name,
+        aliases=_PROVIDER_DEFINITION.rules_aliases,
+        noise_profile=_PROVIDER_DEFINITION.noise_profile,
         cleanup=ProviderCleanupRules(
             markdown_promo_tokens=SPRINGER_NATURE_MARKDOWN_PROMO_TOKENS,
             chrome_section_headings=SPRINGER_NATURE_CHROME_SECTION_HEADINGS,
@@ -2131,5 +2182,5 @@ PROVIDER_BUNDLE = ProviderBundle(
             overrides=SPRINGER_AVAILABILITY_OVERRIDES,
         ),
     ),
-    sources=("springer_html", "springer_pdf"),
+    sources=_PROVIDER_DEFINITION.sources,
 )

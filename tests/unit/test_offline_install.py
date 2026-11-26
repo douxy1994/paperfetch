@@ -1,8 +1,8 @@
 from __future__ import annotations
+
+import json
 import unittest
 from pathlib import Path
-import json
-
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -30,66 +30,10 @@ class OfflineInstallTests(unittest.TestCase):
         self.assertNotIn("camoufox.ensure_runtime()", linux_script)
         self.assertNotIn('assert hasattr(camoufox, "launch")', linux_script)
         self.assertIn(
-            "from paper_fetch.providers.browser_runtime.camoufox_manager import "
-            "CamoufoxBrowserManager",
+            "from paper_fetch.providers.browser_runtime.byparr_engine import "
+            "verify_package_installation",
             linux_script,
         )
-
-    def test_windows_installer_helper_uses_camoufox_runtime_smoke(self) -> None:
-        script = WINDOWS_INSTALLER_HELPER.read_text(encoding="utf-8")
-
-        self.assertNotIn("[switch]$ProbeLaunch", script)
-        self.assertIn("[string]$LogPath", script)
-        self.assertIn("Invoke-InstallerStep", script)
-        self.assertIn('Invoke-InstallerStep -Name "smoke checks"', script)
-        self.assertIn("non-critical warning", script)
-        self.assertIn("exit 2", script)
-        self.assertIn("exit 0", script)
-        self.assertIn("function Invoke-RuntimePythonScript", script)
-        self.assertIn("[System.IO.Path]::GetTempPath()", script)
-        self.assertIn("[System.Guid]::NewGuid()", script)
-        self.assertIn(
-            "Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue",
-            script,
-        )
-        self.assertIn("Invoke-RuntimePythonScript -Script @'", script)
-        self.assertIn("Invoke-RuntimePythonScript -Script $browserRuntimeCheck", script)
-        self.assertIn("import camoufox", script)
-        self.assertIn("import camoufox", script)
-        self.assertIn("import playwright", script)
-        self.assertIn(
-            "from paper_fetch.providers.browser_runtime.camoufox_manager import "
-            "CamoufoxBrowserManager",
-            script,
-        )
-        self.assertIn('assert hasattr(camoufox, "Camoufox")', script)
-        self.assertNotIn('assert hasattr(camoufox, "launch")', script)
-        self.assertNotIn("PAPER_FETCH_BROWSER_USER_AGENT", script)
-        self.assertIn("$OfflineEnvKeys = @(", script)
-        self.assertIn("$manifest.mcp.env_keys", script)
-        self.assertIn('Where-Object { $_ -ne "PAPER_FETCH_ENV_FILE" }', script)
-        self.assertIn("Format-DotenvAssignment", script)
-        self.assertNotIn("CLOAKBROWSER_", script)
-        self.assertNotIn("probe-launch", script)
-        self.assertIn("MATHML_TO_LATEX_NODE_BIN", script)
-        self.assertIn("PAPER_FETCH_IMAGE_TOOLS_DIR", script)
-        self.assertIn("playwright/driver/node.exe", script)
-        self.assertIn('PAPER_FETCH_BROWSER_HEADLESS = "true"', script)
-        self.assertIn("PAPER_FETCH_BROWSER_HEADLESS", script)
-        self.assertIn('@("--version")', script)
-        self.assertIn(
-            '$args += @("--", $McpName, $python, "-X", "utf8", "-m", "paper_fetch.mcp.server")',
-            script,
-        )
-        self.assertIn('$args = @("mcp", "add", "-s", "user")', script)
-        self.assertIn('"remove", "-s", "user"', script)
-        self.assertNotIn('"-X", "utf8", "-c"', script)
-        self.assertNotIn("sessions.list", script)
-        self.assertNotIn("playwright.sync_api", script)
-        self.assertIn("function Test-SkillBundleIntegrity", script)
-        self.assertIn('Join-Path $InstallRoot "scripts/skill_integrity.py"', script)
-        self.assertIn('Name "bundled skill integrity" -Required', script)
-        self.assertIn('Name "skill installation" -Required', script)
 
     def test_windows_inno_installer_preserves_user_payload_and_restores_offline_env_before_helper(
         self,
@@ -141,7 +85,7 @@ class OfflineInstallTests(unittest.TestCase):
         self.assertIn('" -Action Install', script)
         self.assertIn("RestoreOfflineEnv;\n    RunPostInstallHelper;", script)
         self.assertIn("RunPostInstallHelper;\n    PrepareBrowsers;", script)
-        self.assertIn("--prepare-browsers all --non-interactive --result", script)
+        self.assertIn("--prepare-browsers --non-interactive --result", script)
         self.assertIn("browser-setup-results.txt", script)
         self.assertIn("Browser preparation: ready", script)
         self.assertIn("Browser preparation: not ready", script)
@@ -167,15 +111,15 @@ class OfflineInstallTests(unittest.TestCase):
             (REPO_ROOT / "installer" / "manifest.json").read_text(encoding="utf-8")
         )
 
-        mcp_env_keys = manifest["mcp"]["env_keys"]
+        mcp_env_keys = manifest["runtime"]["env_keys"]
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(manifest["skill"], {"name": "paper-fetch-skill"})
         self.assertNotIn("env_sets", manifest)
         self.assertIn("MATHML_TO_LATEX_NODE_BIN", mcp_env_keys)
         self.assertIn("PAPER_FETCH_IMAGE_TOOLS_DIR", mcp_env_keys)
         installer = LINUX_INSTALLER.read_text(encoding="utf-8")
-        self.assertIn('SHELL_ENV_KEYS=("${MCP_ENV_KEYS[@]}")', installer)
-        self.assertIn('ACTIVATE_ENV_KEYS=("${MCP_ENV_KEYS[@]}")', installer)
+        self.assertIn('SHELL_ENV_KEYS=("${RUNTIME_ENV_KEYS[@]}")', installer)
+        self.assertIn('ACTIVATE_ENV_KEYS=("${RUNTIME_ENV_KEYS[@]}")', installer)
         self.assertIn('[ "$key" != "PAPER_FETCH_ENV_FILE" ]', installer)
 
     def test_windows_offline_build_writes_default_mathml_node_env(self) -> None:
@@ -185,8 +129,8 @@ class OfflineInstallTests(unittest.TestCase):
         self.assertIn("PAPER_FETCH_IMAGE_TOOLS_DIR", script)
         self.assertIn("--offline-bundle", script)
         self.assertIn("--repo-root", script)
-        self.assertIn("runtime/Lib/site-packages/playwright/driver/node.exe", script)
-        self.assertIn("do not rely on a bare `node` from PATH", script)
+        self.assertIn("runtime/node/node.exe", script)
+        self.assertIn("PLAYWRIGHT_NODEJS_PATH", script)
 
     def test_linux_offline_build_uses_image_tools_offline_bundle_mode(self) -> None:
         script = LINUX_OFFLINE_BUILD.read_text(encoding="utf-8")
@@ -194,3 +138,33 @@ class OfflineInstallTests(unittest.TestCase):
         self.assertIn("-m paper_fetch.image_tools.install", script)
         self.assertIn("--offline-bundle", script)
         self.assertIn('--repo-root "$REPO_DIR"', script)
+
+    def test_offline_cli_launcher_prepends_bundled_tool_paths(self) -> None:
+        script = LINUX_OFFLINE_BUILD.read_text(encoding="utf-8")
+        launcher = script.split('cat > "$bin/paper-fetch"', 1)[1].split("\nEOF", 1)[0]
+        self.assertIn(
+            'export PATH="$INSTALL_ROOT/bin:$INSTALL_ROOT/formula-tools/bin:'
+            '$INSTALL_ROOT/image-tools/bin${PATH:+:$PATH}"',
+            launcher,
+        )
+
+    def test_offline_cli_reads_only_regular_default_env_binding(self) -> None:
+        script = LINUX_OFFLINE_BUILD.read_text(encoding="utf-8")
+        launcher = script.split('cat > "$bin/paper-fetch"', 1)[1].split("\nEOF", 1)[0]
+        self.assertIn(
+            'default_env_file="$INSTALL_ROOT/runtime/default-env-file"', launcher
+        )
+        self.assertIn(
+            '[ -f "$default_env_file" ] && [ ! -L "$default_env_file" ]', launcher
+        )
+        self.assertIn("IFS= read -r PAPER_FETCH_ENV_FILE", launcher)
+
+    def test_user_launcher_is_installed_after_validation_and_shell_integration(
+        self,
+    ) -> None:
+        script = LINUX_INSTALLER.read_text(encoding="utf-8")
+        main = script.split("main() {", 1)[1]
+        launcher = main.index("\n  install_user_launcher\n")
+        self.assertLess(main.index("\n  check_macos_quarantine\n"), launcher)
+        self.assertLess(main.index("\n  install_runtime_payload\n"), launcher)
+        self.assertIn("\n  write_shell_startup_file\n  install_user_launcher\n", main)

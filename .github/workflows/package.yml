@@ -69,14 +69,14 @@ jobs:
           import sys
 
           import paper_fetch
-          from paper_fetch.mcp.server import build_server
+          from paper_fetch.cli import build_parser
 
           assert paper_fetch.__version__
-          assert build_server().name == "paper-fetch"
+          assert build_parser().prog == "paper-fetch"
           formula = resources.files("paper_fetch.resources.formula")
           manifest = resources.files("paper_fetch.resources.manifest")
           assert formula.joinpath("mathml_to_latex_cli.mjs").is_file()
-          assert manifest.joinpath("manifest-record-v2.schema.json").is_file()
+          assert manifest.joinpath("manifest-record-v3.schema.json").is_file()
           skill = Path(sys.prefix) / "share/paper-fetch-skill/skills/paper-fetch-skill"
           assert skill.joinpath("SKILL.md").is_file()
           assert skill.joinpath("references/tool-contract.md").is_file()

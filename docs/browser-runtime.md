@@ -4,21 +4,27 @@
 管理线程、context、状态目录与资源释放。组件和状态模式见[浏览器后端](browser-backends.md)，
 安装与预置见[部署指南](deployment.md#浏览器安装与准备)。
 
+`browser` 与 `full` 使用互斥平台依赖：Windows/Linux x64（`AMD64`、`amd64`、`x86_64`）
+安装 InvisiblePlaywright 0.58.0、invisible-core 68.80.0 和 Playwright `>=1.58,<2`（锁定 1.65.2），
+不安装 Camoufox；macOS 与 Linux arm64 使用 Camoufox 0.5.9 和 Playwright
+`>=1.58,<1.63`（锁定 1.62.0），不安装 Invisible 系列。Linux arm64 仅沿用在线支持，不新增离线发行资产。
+x64 的浏览器准备不下载 Camoufox 或 fpgen，保留宿主 Playwright 的 HTTP 请求通道。
+
 ## 依赖方向
 
 ```text
 provider/browser workflow
         ↓
-browser_runtime facade + BrowserRuntimeConfig
+browser_runtime facade (api / html_fetcher / readiness / telemetry) + BrowserRuntimeConfig
         ↓
-RuntimeContext.new_browser_context_for_runtime_config
+backends.byparr.ByparrBackend
+        ↓
+RuntimeContext.new_browser_context_for_runtime_config → BrowserSessions（请求独立、线程归属）
         ↓
 PublisherProfileManager / ByparrManager
 ```
 
-provider 只读取显式 `BrowserRuntimeConfig`，不探测 backend、不持有全局 browser，
-也不直接导入 Camoufox 私有实现。缺少 `browser` extra 时，静态状态返回结构化
-缺失依赖；core import 和非 browser provider 仍可正常工作。
+浏览器 HTML 导航与原子 DOM 快照、就绪探测和页面遥测分别归位在 `providers.browser_runtime.{html_fetcher,readiness,telemetry}`，后端层拍平为单一 `ByparrBackend`。`RuntimeContext` 仅保留委托给 `BrowserSessions` 的会话方法。provider 只读取显式 `BrowserRuntimeConfig`，不探测 backend、不持有全局 browser，也不直接导入引擎私有实现。缺少 `browser` extra 时，静态状态返回结构化缺失依赖；core import 和非 browser provider 仍可正常工作。
 
 ## 生命周期与线程边界
 
@@ -28,19 +34,22 @@ figure page discovery、图片、附件、auth 与 preflight 均通过同一 run
 所属浏览器会话及其控制资源。Playwright sync 对象不跨线程共享；资产调度通过
 caller-thread 机制调用浏览器，direct HTTP 仍可并行。
 
-原生模式由 profile owner 管理 `persistent_context=True`、出版社归属与目录锁；JSON
-模式由原有状态 owner 管理过滤后快照，选择规则见[状态模式](browser-backends.md#状态模式)。
+`BrowserSessions` 负责 manager 创建/复用、profile 冲突、出版社切换、诊断与关闭；`RuntimeContext` 保留取消、提交屏障、transport 和请求缓存。batch child 各自拥有会话 owner，只共享 transport。关闭先释放所属线程的缓存页面与 manager，再清理请求缓存，最后关闭自有 transport；其他线程的会话及关闭中的 manager 仍保留句柄，外层关闭只 fence 提交，等待 worker 收敛。
+
+bundle 的 `BrowserAssetPolicy` 显式声明附件点击和 figure page 能力、调度与 preview hooks；`BrowserPagePolicy` 承担页面复核。共享执行代码按能力调用 provider adapter，保持既有候选顺序、并发和重试。单个 HTML 候选执行与文档诊断收集分别封装，页面准备回调统一接收取消入口。
+
+所有 provider 由原生 profile owner 管理持久上下文、出版社归属与目录锁；认证、预检、正文及资产共享相同目录。
 规范化目录使用进程间排他锁，同目录请求排队，不同出版社可并行；等待遵守取消和
 请求期限。切换出版社前关闭上一会话并释放锁，不交叉持锁等待。外部占用、归属冲突、
 元数据损坏和等待超时明确报错，不删除 Firefox 原生锁或回退临时会话。
 
 显式 executable 必须匹配当前平台引擎：Invisible 校验 release seal，Camoufox 读取
 相邻 `version.json`；配置边界见[浏览器后端](browser-backends.md#选择与配置)。
-启动进度与错误写 stderr；MCP stdio 的 stdout 仅承载 JSON-RPC。
+启动进度与错误写 stderr；CLI stdout 默认只承载逐篇 JSON 回执。
 
 ## HTML 策略与资源阻断
 
-browser profile 的正文策略是内部配置，不改变 CLI/MCP schema。provider 决定候选 URL、
+browser profile 的正文策略是内部配置，不改变 CLI schema。provider 决定候选 URL、
 readiness 和允许的资源阻断；具体获取顺序与例外见[provider 指南](providers.md)。
 媒体阻断只作用于相应页面，不扩展到其他 provider 或任意 XHR/fetch。
 
@@ -51,14 +60,14 @@ provider preparation 前的快照，之后重新捕获以保留展开的引用�
 
 ### 补充材料索引
 
-独立 `target=supplementary` 任务的浏览器索引模式复用同一受管浏览器 runtime 和页面附件下载路径，不要求正文就绪，允许摘要页及正文付费页上的公开材料索引；附件自身仍遵守访问限制。材料范围与逐项诊断见 [CLI 说明](cli.md#独立补充材料任务)。macOS 合同中的 `browser.supplementary_index_without_body` 同步记录此边界。
+独立 `target=supplementary` 任务的浏览器索引模式复用同一受管浏览器 runtime 和页面附件下载路径，不要求正文就绪，允许摘要页及正文付费页上的公开材料索引；附件自身仍遵守访问限制。材料范围与逐项诊断见 [CLI 说明](cli.md#独立补充材料任务)。
 
 ### PNAS 获取边界
 
 PNAS 正文使用浏览器 DOM；就绪采样覆盖 `p` 和 `[role="paragraph"]`，从选中正文
 容器的 `textContent` 生成指纹，避免布局变化重置稳定性判断。仍要求两次相同指纹、
 750ms 观察间隔和每候选 8 秒预算；首次同步浏览器调用可能受页面执行阻塞影响。
-正文图片在 JSON 与原生状态模式下均先直连，失败后复用同主机恢复决策；浏览器恢复
+正文图片先直连，失败后复用同主机恢复决策；浏览器恢复
 优先通过同会话 `context_get` 携带 cookie 和文章 Referer 收取原始字节，成功即返回，
 失败才进入原有页面请求与图片恢复路径，同一轮不重复 context request。原图候选、
 并发上限和验收保持不变。侧栏统计请求拦截不构成性能保证。项目尚未接入 PMC
@@ -95,11 +104,8 @@ Cookie、Authorization、storage-state 或原始失败 HTML。
   `allowed_hosts` / 额外敏感 header 仍逐跳生效。
 - Browser cookie 转 direct opener 时使用标准 `CookieJar`，保留 host-only/domain、
   RFC path boundary、secure 与 expiry，避免把 publisher cookie 扩到子域或相邻路径。
-- `persistent_profile` diagnostics 区分原生目录加载、同 context 复用和 JSON 导入；
-  `storage_state_load.used` 只在本次实际导入 JSON 时为 true，不把存在的快照标为已注入。
-  JSON 导出独立记录于 `storage_state_save`。两种状态模式的目录、JSON 导入和 auth
-  回放见[浏览器生命周期](browser-backends.md#生命周期)。
-- MCP 私有缓存使用实际目录与从打开的 context 获取的最新摘要；无法取得可信摘要时
+- `persistent_profile` diagnostics 区分原生目录加载和同 context 复用；不导入或导出 JSON 状态。
+- CLI 私有缓存使用实际目录与从打开的 context 获取的最新摘要；无法取得可信摘要时
   禁用私有缓存读写。元数据只保存摘要，不保存 Cookie 或 localStorage 明文。
 
 ## 二进制资产与资源预算
@@ -141,7 +147,7 @@ Cookie、Authorization、storage-state 或原始失败 HTML。
 
 后端选择、环境变量及状态目录见[浏览器配置](browser-backends.md#选择与配置)，
 渠道、pin、检查间隔和失败重试见[浏览器安装与准备](deployment.md#浏览器安装与准备)。
-CLI、MCP 和 Python API 入口只建立准备作用域，首次使用后端才准备；批次共享准备
+CLI 和 Python API 入口只建立准备作用域，首次使用后端才准备；批次共享准备
 结果，浏览器会话、clients 和认证状态仍按请求隔离。原生 Camoufox 本地验证入口见
 [测试说明](../tests/README.md)。
 
@@ -149,11 +155,17 @@ CLI、MCP 和 Python API 入口只建立准备作用域，首次使用后端才�
 
 `doctor`/`provider_status`、解析和帮助命令保持静态、只读；`fetch`、`auth` 和
 `browser-preflight` 在首次实际启动前准备 runtime。预检随后执行 live 页面访问与可选
-storage-state 保存。受支持的 Cloudflare interstitial 可在原预算内自动处理；登录、
+原生 profile 更新。受支持的 Cloudflare interstitial 可在原预算内自动处理；登录、
 付费、entitlement 与不支持的 challenge 仍遵守访问边界，详见
 [受管 Byparr](browser-backends.md#统一受管-byparr)。
 
 IEEE preflight 不以初始 HTTP 202 或 `/rest/document/` 请求作为终态：它最多等待
 15 秒，直到 `#article` 包含目标文章号。持续的 AWS WAF 页使用
 `reason_code=aws_waf_challenge`、`status=challenge`，diagnostics 保留
-`challenge_provider=aws_waf` 与兼容字段 `legacy_reason_code`。
+`challenge_provider=aws_waf` 。
+
+离线包独立打包官方 Node.js 26.13.0，`PLAYWRIGHT_NODEJS_PATH` 默认指向 POSIX 的 `runtime/node/bin/node` 或 Windows 的 `runtime/node/node.exe`，供各平台的 Playwright 与 Byparr 使用。`MATHML_TO_LATEX_NODE_BIN` 使用同一路径。显式环境覆盖继续生效，Playwright 包内原始文件保留。Windows/Linux x64 使用 InvisiblePlaywright 0.58.0 和 invisible-core 68.80.0。POSIX 上的 Invisible 浏览器由 invisible-core 原生启动。pyee 锁定为 13.0.1。
+
+### AMS 认证前置
+
+AMS 正文、附件发现／下载及定向补图联网前检查 provider 归属、原生状态摘要及人工认证重开验证标记。仅有目录、Cookie 或普通抓取状态不够；正常 Cookie 更新可刷新当前摘要，无需与初次认证摘要一致。已有认证标记无需迁移。CLI 在身份与缓存判断后，在交互终端先认证再继续；批量调度线程按实际 profile 集中认证，跨 CLI 用独立认证锁协调并在取得锁后复查，等待可取消。不预持后续抓取的 profile 租约。非交互及 control-stdin 返回 auth_required，提示写 stderr；Python 入口只报告要求。失败与取消不经 fallback 继续 AMS 获取，也不转换成元数据成功。兼容缓存及已存在的本地文件可复用；resolve/check 不自动认证。portable 检查不替代原生 macos-15 gate。

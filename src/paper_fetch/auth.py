@@ -3,46 +3,45 @@
 from __future__ import annotations
 
 import contextlib
+import time
 import urllib.parse
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable, Mapping
+
+from filelock import FileLock, Timeout
 
 from .config import (
-    AMS_STORAGE_STATE_JSON_ENV_VAR,
     BROWSER_HEADLESS_ENV_VAR,
     BROWSER_TIMEOUT_MS_ENV_VAR,
     BROWSER_USER_AGENT_ENV_VAR,
-    WILEY_STORAGE_STATE_JSON_ENV_VAR,
     build_runtime_env,
-    browser_env_value,
 )
 from .extraction.html.signals import detect_html_block, summarize_html
+from .failure import FailureDiagnostics
+from .http import RequestCancelledError
 from .provider_catalog import (
     ordered_provider_specs,
-    provider_supports_auth,
     provider_domain_matches,
     provider_domains,
+    provider_supports_auth,
 )
-from .providers.browser_runtime import (
-    BrowserRuntimeConfig,
-    BrowserStagedStorageState,
-    ensure_runtime_ready,
-    load_runtime_config,
-    storage_state_path,
-)
-from .providers.browser_runtime.paths import (
-    commit_staged_storage_state,
-    configured_storage_state_path,
-    runtime_with_default_storage_profile,
-    stage_storage_state,
-)
-from .providers.browser_runtime.profile import PublisherProfileManager, profile_path
 from .providers.base import ProviderFailure
+from .providers.browser_runtime.api import ensure_runtime_ready, load_runtime_config
+from .providers.browser_runtime.navigation import navigate_page
+from .providers.browser_runtime.paths import runtime_with_default_profile
+from .providers.browser_runtime.profile import (
+    PublisherProfileManager,
+    _metadata,
+    profile_path,
+)
+from .providers.browser_runtime.types import BrowserRuntimeConfig, BrowserRuntimeFailure
 from .reason_codes import (
     AUTH_FINAL_URL_INVALID,
     AUTH_REPLAY_FAILED,
+    AUTH_REQUIRED,
+    AUTH_STATE_SAVE_FAILED,
     ERROR,
 )
 from .utils import normalize_text, provider_display_name
@@ -83,6 +82,10 @@ AUTH_TARGETS: Mapping[str, AuthTarget] = {
         doi="10.1098/rsos.201200",
         url="https://royalsocietypublishing.org/doi/10.1098/rsos.201200",
     ),
+    "rsc": AuthTarget(
+        doi="10.1039/d5gc03562g",
+        url="https://pubs.rsc.org/gc/article/28/1/309/894100/Photocatalytic-upcycling-of-PET-into-methane",
+    ),
     "annualreviews": AuthTarget(
         doi="10.1146/annurev-control-030123-013355",
         url="https://www.annualreviews.org/content/journals/10.1146/annurev-control-030123-013355",
@@ -109,21 +112,82 @@ AUTH_TARGETS: Mapping[str, AuthTarget] = {
     ),
 }
 
-_LEGACY_AUTH_STORAGE_STATE_ENV_VARS = {
-    "ams": AMS_STORAGE_STATE_JSON_ENV_VAR,
-    "wiley": WILEY_STORAGE_STATE_JSON_ENV_VAR,
-}
-
 
 @dataclass(frozen=True)
 class AuthResult:
     provider: str
-    storage_state_path: Path
     profile_dir: Path | None
     verified: bool
     final_url: str | None
     title: str | None
-    json_export: Mapping[str, Any] | None = None
+
+
+class AuthCancelledError(ProviderFailure, RequestCancelledError):
+    def __init__(self, message: str, *, provider: str, stage: str):
+        super().__init__(
+            "request_cancelled",
+            message,
+            diagnostics=FailureDiagnostics(
+                provider=provider, stage=stage, retryable=False
+            ),
+        )
+
+
+def ams_profile_path(env: Mapping[str, str]) -> Path:
+    runtime = load_runtime_config(env, provider="ams", doi=AUTH_TARGETS["ams"].doi)
+    return profile_path(_runtime_with_auth_profile(runtime, env=env, provider="ams"))
+
+
+def has_verified_ams_profile(env: Mapping[str, str]) -> bool:
+    try:
+        data = _metadata(ams_profile_path(env))
+    except (OSError, BrowserRuntimeFailure):
+        return False
+    auth = data.get("auth")
+    # Fetches refresh the current summary as cookies change. The auth digest is
+    # evidence of the successful reopen, not a pin on the current cookie values.
+    return bool(
+        data.get("provider") == "ams"
+        and data.get("native_initialized")
+        and data.get("state_sha256")
+        and isinstance(auth, dict)
+        and auth.get("native_profile_verified") is True
+        and auth.get("state_replay_verified") is True
+        and auth.get("state_sha256")
+    )
+
+
+def require_ams_auth(env: Mapping[str, str], *, provider: str) -> None:
+    """Python acquisition boundaries report requirements without opening a window."""
+    if provider == "ams" and not has_verified_ams_profile(env):
+        raise ProviderFailure(
+            AUTH_REQUIRED,
+            "AMS requires a verified native profile; run `paper-fetch auth ams`.",
+            diagnostics=FailureDiagnostics(
+                provider="ams", stage="auth_preflight", retryable=False
+            ),
+        )
+
+
+@contextlib.contextmanager
+def ams_auth_coordination(env: Mapping[str, str], *, cancel: Callable[[], None]):
+    """Coordinate CLI authentication separately from the browser profile lease."""
+    path = ams_profile_path(env)
+    path.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(path / ".paper-fetch-auth.lock"))
+    try:
+        while True:
+            cancel()
+            try:
+                lock.acquire(timeout=0)
+                break
+            except Timeout:
+                time.sleep(0.05)
+        cancel()
+        yield
+    finally:
+        if lock.is_locked:
+            lock.release()
 
 
 def browser_auth_provider_names() -> tuple[str, ...]:
@@ -173,7 +237,6 @@ def _manual_auth_prompt(
     provider_label: str,
     url: str,
     profile_dir: Path | None,
-    storage_state_path: Path | None,
 ) -> str:
     lines = [
         f"{provider_label} authentication browser is open.",
@@ -181,8 +244,6 @@ def _manual_auth_prompt(
     ]
     if profile_dir is not None:
         lines.append(f"Profile directory: {profile_dir}")
-    if storage_state_path is not None:
-        lines.append(f"Storage-state JSON: {storage_state_path}")
     lines.extend(
         [
             "Complete any publisher login or verification in the browser.",
@@ -197,7 +258,6 @@ def _wait_for_manual_completion(
     provider_label: str,
     url: str,
     profile_dir: Path | None,
-    storage_state_path: Path | None,
     confirm: Callable[[str], object] | None,
 ) -> None:
     if confirm is None:
@@ -206,7 +266,6 @@ def _wait_for_manual_completion(
         provider_label=provider_label,
         url=url,
         profile_dir=profile_dir,
-        storage_state_path=storage_state_path,
     )
     try:
         confirm(prompt)
@@ -217,25 +276,19 @@ def _wait_for_manual_completion(
         ) from exc
 
 
-def _runtime_with_auth_storage(
+def _runtime_with_auth_profile(
     runtime: BrowserRuntimeConfig,
     *,
     env: Mapping[str, str],
     provider: str,
-    storage_state_path: Path | None = None,
 ) -> BrowserRuntimeConfig:
     if runtime.profile_dir is None and runtime.user_data_dir is None:
-        runtime = runtime_with_default_storage_profile(
+        runtime = runtime_with_default_profile(
             runtime,
             env=env,
             provider=provider,
         )
-    if storage_state_path is None:
-        return runtime
-    return replace(
-        runtime,
-        storage_state_path=storage_state_path.expanduser().resolve(),
-    )
+    return runtime
 
 
 def _browser_page_snapshot(
@@ -299,6 +352,11 @@ def _require_accepted_auth_page(
                 f"{provider_label} authentication is still blocked "
                 f"({detected.reason}): {detected.message}"
             ),
+            diagnostics=FailureDiagnostics(
+                provider=provider,
+                http_status=status,
+                details={"challenge_reason": detected.reason},
+            ),
         )
     if not title and not normalize_text(html):
         raise ProviderFailure(
@@ -324,7 +382,7 @@ def authenticate_provider_profile(
 
     runtime_env = build_runtime_env() if env is None else build_runtime_env(env)
     fetch_headless = normalize_text(
-        browser_env_value(runtime_env, BROWSER_HEADLESS_ENV_VAR)
+        str(runtime_env.get(BROWSER_HEADLESS_ENV_VAR, "")).strip()
     ).lower() not in {
         "0",
         "false",
@@ -332,12 +390,6 @@ def authenticate_provider_profile(
         "off",
     }
     runtime_env[BROWSER_HEADLESS_ENV_VAR] = "0"
-    explicit_storage_path = configured_storage_state_path(
-        runtime_env, provider=provider_key
-    )
-    legacy_storage_env_var = _LEGACY_AUTH_STORAGE_STATE_ENV_VARS.get(provider_key)
-    if legacy_storage_env_var is not None:
-        runtime_env.pop(legacy_storage_env_var, None)
     if timeout_ms is not None:
         runtime_env[BROWSER_TIMEOUT_MS_ENV_VAR] = str(timeout_ms)
     if browser_user_agent:
@@ -348,22 +400,19 @@ def authenticate_provider_profile(
         provider=provider_key,
         doi=auth_target.doi,
     )
-    runtime = _runtime_with_auth_storage(
+    runtime = _runtime_with_auth_profile(
         runtime,
         env=runtime_env,
         provider=provider_key,
-        storage_state_path=explicit_storage_path,
     )
     ensure_runtime_ready(runtime)
 
     profile_dir = profile_path(runtime)
-    resolved_storage_state_path = storage_state_path(runtime)
     manager: Any | None = None
     context = None
     page = None
     final_url: str | None = None
     title: str | None = None
-    staged_state: BrowserStagedStorageState | None = None
     try:
         if browser_user_agent:
             raise ProviderFailure(
@@ -376,18 +425,14 @@ def authenticate_provider_profile(
                 "Camoufox authentication requires a provider profile directory.",
             )
         profile_dir.mkdir(parents=True, exist_ok=True)
-        if runtime.state_mode == "json":
-            from .providers.browser_runtime.byparr_manager import (
-                ByparrManager,
-            )
-
-            manager = ByparrManager(runtime)
-        else:
-            manager = PublisherProfileManager(runtime)
+        manager = PublisherProfileManager(runtime)
         context = manager.new_context()
+        if provider_key == "ams":
+            # A failed explicit reauthentication must not leave its changed
+            # native state carrying the previous successful auth marker.
+            manager.metadata.pop("auth", None)
+            manager.refresh()
         page = context.new_page()
-        from .providers.browser_runtime.navigation import navigate_page
-
         navigate_page(
             page,
             active_url,
@@ -398,7 +443,6 @@ def authenticate_provider_profile(
             provider_label=provider_label,
             url=active_url,
             profile_dir=profile_dir,
-            storage_state_path=resolved_storage_state_path,
             confirm=confirm,
         )
         final_url, title = _require_accepted_auth_page(
@@ -407,23 +451,34 @@ def authenticate_provider_profile(
             provider_label=provider_label,
             fallback_url=active_url,
         )
-        if runtime.state_mode == "json":
-            staged_state, stage_result = stage_storage_state(
-                context, runtime, filter_url=final_url
-            )
-            if staged_state is None or not commit_staged_storage_state(
-                staged_state, runtime
-            ).get("saved"):
-                raise ProviderFailure(
-                    ERROR,
-                    f"Cannot save accepted {provider_label} browser authentication state.",
-                )
-    except ProviderFailure:
+    except RequestCancelledError as exc:
+        raise AuthCancelledError(
+            str(exc), provider=provider_key, stage="auth_manual_check"
+        ) from exc
+    except ProviderFailure as error:
+        error.diagnostics = error.diagnostics.with_updates(
+            provider=provider_key,
+            stage="auth_manual_check",
+            details={
+                **error.diagnostics.details,
+                "headless": runtime.headless,
+                "window_mode": "headless" if runtime.headless else "headed",
+            },
+        )
         raise
     except Exception as exc:
         message = normalize_text(str(exc)) or exc.__class__.__name__
         raise ProviderFailure(
-            ERROR, f"{provider_label} authentication failed: {message}"
+            ERROR,
+            f"{provider_label} authentication failed: {message}",
+            diagnostics=FailureDiagnostics(
+                provider=provider_key,
+                stage="auth_manual_check",
+                details={
+                    "headless": runtime.headless,
+                    "window_mode": "headless" if runtime.headless else "headed",
+                },
+            ),
         ) from exc
     finally:
         for value in (page, manager):
@@ -433,23 +488,14 @@ def authenticate_provider_profile(
             except Exception:
                 pass
 
-    # Native replay is the auth condition; JSON export is an auxiliary snapshot.
+    # Verify authentication by reopening the same native profile.
     replay_runtime = replace(runtime, headless=fetch_headless)
     manager = None
     page = None
     try:
-        if replay_runtime.state_mode == "json":
-            from .providers.browser_runtime.byparr_manager import (
-                ByparrManager,
-            )
-
-            manager = ByparrManager(replay_runtime)
-        else:
-            manager = PublisherProfileManager(replay_runtime)
+        manager = PublisherProfileManager(replay_runtime)
         context = manager.new_context()
         page = context.new_page()
-        from .providers.browser_runtime.navigation import navigate_page
-
         navigate_page(
             page,
             active_url,
@@ -463,34 +509,44 @@ def authenticate_provider_profile(
             fallback_url=active_url,
         )
         digest = manager.refresh()
+        if not digest:
+            raise ProviderFailure(
+                AUTH_STATE_SAVE_FAILED,
+                f"{provider_label} native profile did not expose a saved state summary.",
+            )
         manager.metadata["auth"] = {
-            "native_profile_verified": runtime.state_mode == "native",
+            "native_profile_verified": True,
             "state_replay_verified": True,
             "headless": fetch_headless,
             "state_sha256": digest,
         }
-        try:
-            staged_state, stage_result = stage_storage_state(
-                context, runtime, filter_url=final_url
-            )
-            if staged_state is None:
-                save_result = {**stage_result, "saved": False}
-            else:
-                save_result = commit_staged_storage_state(staged_state, runtime)
-                if save_result.get("saved"):
-                    manager.note_json_export(staged_state.path)
-        except Exception as exc:
-            save_result = {
-                "attempted": True,
-                "saved": False,
-                "reason": "export_failed",
-                "error": normalize_text(str(exc)),
-            }
-    except ProviderFailure:
+    except RequestCancelledError as exc:
+        raise AuthCancelledError(
+            str(exc), provider=provider_key, stage="auth_profile_reopen"
+        ) from exc
+    except ProviderFailure as error:
+        error.diagnostics = error.diagnostics.with_updates(
+            provider=provider_key,
+            stage="auth_profile_reopen",
+            details={
+                **error.diagnostics.details,
+                "headless": replay_runtime.headless,
+                "window_mode": "headless" if replay_runtime.headless else "headed",
+            },
+        )
         raise
     except Exception as exc:
         raise ProviderFailure(
-            AUTH_REPLAY_FAILED, f"{provider_label} native profile replay failed: {exc}"
+            AUTH_REPLAY_FAILED,
+            f"{provider_label} native profile replay failed: {exc}",
+            diagnostics=FailureDiagnostics(
+                provider=provider_key,
+                stage="auth_profile_reopen",
+                details={
+                    "headless": replay_runtime.headless,
+                    "window_mode": "headless" if replay_runtime.headless else "headed",
+                },
+            ),
         ) from exc
     finally:
         if page is not None:
@@ -501,10 +557,8 @@ def authenticate_provider_profile(
 
     return AuthResult(
         provider=provider_key,
-        storage_state_path=resolved_storage_state_path,
         profile_dir=profile_dir,
         verified=True,
         final_url=final_url,
         title=title,
-        json_export=save_result,
     )

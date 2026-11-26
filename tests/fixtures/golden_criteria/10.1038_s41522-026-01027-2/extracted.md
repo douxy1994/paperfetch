@@ -3,7 +3,7 @@ title: "Choline counteracts pregnancy undernutrition-associated colitis in sheep
 authors: "Weibin Wu, Peng Jiao, Yamei Gu, Huizhen Lu, Caiyun Fan, Zheng Sun, Lizhuang Hao, Shengyong Mao, Jianbo Cheng, Yanfeng Xue"
 journal: "npj Biofilms and Microbiomes"
 doi: "10.1038/s41522-026-01027-2"
-published: "2026/05/30"
+publication_dates: [{"kind": "online", "value": "2026/05/30", "source": "citation_online_date"}, {"kind": "unspecified", "value": "2026-05-30", "source": "dc.date"}, {"kind": "unspecified", "value": "2026-05-30", "source": "prism.publicationdate"}]
 source: "springer_html"
 has_fulltext: true
 content_kind: "fulltext"
@@ -16,6 +16,8 @@ token_estimate: 14911
 ## Abstract
 
 High-fertility sheep experience undernutrition during late gestation, which induces body metabolic disruption and intestinal inflammation. Crucially, the gut microbiota-bile acid axis is a promising intestinal inflammation target, but how choline modulates this axis in livestock enteritis is unknown. This study investigated choline’s protective mechanisms against undernutrition-induced intestinal inflammation in sheep, focusing on gut microbiota and bile acid regulation. Choline consistently alleviates colitis severity, restores epithelial barrier integrity, and suppresses intestinal inflammation. These protective effects are accompanied by pronounced remodeling of the colonic microbial ecosystem, characterized by the enrichment of *Clostridiales bacterium* to elevate bile salt hydrolase activity and regulate bile acid homeostasis. Concomitantly, choline reshapes colonic bile acid profiles, normalizing total bile acid levels and selectively restoring DCA abundances. Mechanistically, the anti-inflammatory effects of DCA depend on Nur77 activation and subsequent suppression of NF-κB signaling across in vivo and in vitro systems. These findings provide preliminary evidence for a putative choline-microbiota-bile acid-immune signaling axis that confers protection against undernutrition-associated colitis and support choline intervention as a pregnancy-compatible nutritional strategy for intestinal inflammatory disorders in animal.
+
+![Figure](https://media.springernature.com/lw685/springer-static/image/art%3A10.1038%2Fs41522-026-01027-2/MediaObjects/41522_2026_1027_Figa_HTML.png)
 
 ## Introduction
 

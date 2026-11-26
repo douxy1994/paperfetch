@@ -8,10 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from paper_fetch.providers.browser_runtime.camoufox_manager import (
-    CamoufoxBrowserManager,
-)
-
+from paper_fetch.providers.browser_runtime.byparr_manager import ByparrManager
+from paper_fetch.providers.browser_runtime.types import BrowserRuntimeConfig
 
 NATIVE_CAMOUFOX_TEST_ENV = "PAPER_FETCH_RUN_NATIVE_CAMOUFOX_TEST"
 
@@ -46,7 +44,7 @@ def test_prepared_official_camoufox_bundle_launches_both_context_modes(
 ) -> None:
     if os.environ.get(NATIVE_CAMOUFOX_TEST_ENV) != "1":
         pytest.skip(
-            f"set {NATIVE_CAMOUFOX_TEST_ENV}=1 after preparing managed Camoufox and fpgen"
+            f"set {NATIVE_CAMOUFOX_TEST_ENV}=1 after preparing managed Camoufox, fpgen and Byparr"
         )
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         pytest.skip("native Camoufox bundle evidence requires Darwin arm64")
@@ -57,6 +55,7 @@ def test_prepared_official_camoufox_bundle_launches_both_context_modes(
     from camoufox.fingerprints import Screen
 
     install_dir, expected_runtime_path = _prepared_managed_install()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(install_dir.parent))
     # Global pytest policy isolates XDG_CACHE_HOME. Point only this opt-in
     # native process at the fixed managed cache. The ownership/config checks
     # above happen before Camoufox can clean an incompatible install directory.
@@ -124,7 +123,18 @@ def test_prepared_official_camoufox_bundle_launches_both_context_modes(
     assert executable_path.parent.name == "MacOS"
     assert properties_path.parent.name == "Resources"
 
-    browser_manager = CamoufoxBrowserManager(headless=True)
+    component_cache_dir = Path(os.environ["PAPER_FETCH_BROWSER_COMPONENT_CACHE"])
+    browser_manager = ByparrManager(
+        BrowserRuntimeConfig(
+            provider="pnas",
+            doi="offline-ephemeral",
+            artifact_dir=tmp_path,
+            headless=True,
+            user_agent=None,
+            component_cache_dir=component_cache_dir,
+        ),
+        local_check=True,
+    )
     browser_context = browser_manager.new_context()
     try:
         page = browser_context.new_page()
@@ -136,7 +146,6 @@ def test_prepared_official_camoufox_bundle_launches_both_context_modes(
     # The existing native bundle gate also proves the publisher profile owner,
     # native OS-lock handling and cross-restart state, without JSON replay.
     from paper_fetch.providers.browser_runtime.profile import PublisherProfileManager
-    from paper_fetch.providers.browser_runtime.types import BrowserRuntimeConfig
 
     config = BrowserRuntimeConfig(
         provider="pnas",
@@ -145,7 +154,7 @@ def test_prepared_official_camoufox_bundle_launches_both_context_modes(
         user_data_dir=tmp_path / "camoufox-profile",
         headless=True,
         user_agent=None,
-        persist_storage_state=False,
+        component_cache_dir=component_cache_dir,
     )
     for attempt in range(2):
         persistent_manager = PublisherProfileManager(config)
@@ -189,16 +198,21 @@ def test_prepared_official_camoufox_bundle_launches_both_context_modes(
     # The offline wizard reuses the prepared runtime and fingerprint model,
     # then verifies only about:blank without downloads or provider state.
     from paper_fetch.offline_setup import Setup
-    from paper_fetch.providers.browser_runtime import preparation
+    from paper_fetch.providers.browser_runtime import byparr_preparation, preparation
 
     monkeypatch.setattr(
         preparation,
         "prepare_camoufox_managed_runtime",
         lambda: pytest.fail("optional wizard must reuse the valid native bundle"),
     )
+    monkeypatch.setattr(
+        byparr_preparation,
+        "download",
+        lambda *_args, **_kwargs: pytest.fail(
+            "native bundle test must reuse the prepared Byparr component"
+        ),
+    )
     setup = Setup(tmp_path, tmp_path / "offline.env")
     setup.browser(selected=True)
-    assert "Camoufox: ready" in setup.summary()
-    assert (
-        "Fingerprint model and real backend; local script verified" in setup.summary()
-    )
+    assert "Byparr: ready" in setup.summary()
+    assert "shared page verified" in setup.summary()

@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-from ...quality.access_boundary import propagate_paywall
-
-from ...quality.access_boundary import raise_for_paywall, use_html_analysis_context
-
 import hashlib
 import logging
-from dataclasses import dataclass, replace
 import time
-from typing import TYPE_CHECKING, Any, cast
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, cast
 
 from ...extraction.html.assets import extract_scoped_html_assets
 from ...extraction.html.signals import (
@@ -22,6 +18,16 @@ from ...extraction.html.signals import (
 from ...http import diagnostic_url_payload
 from ...metadata.types import ProviderMetadata
 from ...models import AssetProfile
+from ...page_diagnostics import (
+    PageDiagnosticRequest,
+    capture_page_diagnostic,
+    is_empty_article_shell,
+)
+from ...quality.access_boundary import (
+    propagate_paywall,
+    raise_for_paywall,
+    use_html_analysis_context,
+)
 from ...reason_codes import (
     ABSTRACT_ONLY,
     AWS_WAF_CHALLENGE,
@@ -35,17 +41,18 @@ from ...reason_codes import (
     STRUCTURED_MISSING_BODY_SECTIONS,
 )
 from ...runtime import RuntimeContext
-from ...page_diagnostics import (
-    PageDiagnosticRequest,
-    capture_page_diagnostic,
-    is_empty_article_shell,
-)
-from ...tracing import fulltext_marker, trace_from_markers
+from ...tracing import fulltext_event
 from ...utils import normalize_text
+from .._registry import provider_bundle
+from ..atypon_browser_workflow import (
+    extract_atypon_browser_workflow_markdown,
+    extract_browser_workflow_asset_html_scopes,
+    rewrite_inline_figure_links,
+)
+from ..base import ProviderContent, RawFulltextPayload
 from ..browser_runtime import (
     BrowserFetchedHtml,
     BrowserHtmlFetchOptions,
-    BrowserRuntimeConfig,
     BrowserRuntimeFailure,
     merge_browser_context_seeds,
 )
@@ -54,12 +61,6 @@ from ..browser_runtime.api import (
     DEFAULT_BROWSER_RUNTIME_WARM_WAIT_SECONDS,
     fetch_html_with_browser,
 )
-from ..atypon_browser_workflow import (
-    extract_browser_workflow_asset_html_scopes,
-    extract_atypon_browser_workflow_markdown,
-    rewrite_inline_figure_links,
-)
-from ..base import ProviderContent, RawFulltextPayload
 from .shared import normalize_browser_url
 
 logger = logging.getLogger("paper_fetch.providers.browser_workflow")
@@ -247,47 +248,16 @@ def _with_browser_runtime_trace_history(
     return replace(html_result, diagnostics=diagnostics)
 
 
-def _remaining_wiley_review_candidates(
-    provider: str,
-    html_candidates: Sequence[str],
-    html_result: BrowserFetchedHtml,
+def _remaining_review_candidates(
+    provider: str, html_candidates: Sequence[str], html_result: BrowserFetchedHtml
 ) -> list[str]:
-    if normalize_text(
-        provider
-    ).lower() != "wiley" or html_result.response_status not in {401, 403}:
-        return []
-    trace = _browser_runtime_trace(html_result.diagnostics)
-    candidates = trace.get("candidates")
-    if not isinstance(candidates, list):
-        return []
-    confirmed_review = False
-    for candidate in reversed(candidates):
-        if not isinstance(candidate, Mapping):
-            continue
-        review = candidate.get(_HTTP_ACCESS_STATUS_REVIEW_KEY)
-        if not isinstance(review, Mapping):
-            continue
-        if (
-            review.get("candidate_confirmed") is True
-            and review.get("fulltext_acceptance") == "rejected"
-        ):
-            confirmed_review = True
-            break
-    if not confirmed_review:
-        return []
-
-    failed_source = normalize_browser_url(html_result.source_url)
-    if not failed_source:
-        return []
-    normalized_candidates = [
-        normalize_browser_url(candidate) or normalize_text(candidate)
-        for candidate in html_candidates
-    ]
     try:
-        failed_index = normalized_candidates.index(failed_source)
-    except ValueError:
+        callback = provider_bundle(
+            provider
+        ).browser_page_policy.remaining_review_candidates
+    except KeyError:
         return []
-    return list(html_candidates[failed_index + 1 :])
+    return callback(html_candidates, html_result) if callback is not None else []
 
 
 def _browser_page_state(
@@ -356,97 +326,6 @@ def _empty_shell_retry_decision(
     return decision
 
 
-def _commit_accepted_storage_state(
-    html_result: BrowserFetchedHtml,
-    runtime: BrowserRuntimeConfig,
-    *,
-    context: RuntimeContext | None = None,
-) -> tuple[BrowserFetchedHtml, list[str]]:
-    """Commit staged state only after provider HTML extraction succeeded."""
-
-    stage = html_result.staged_storage_state
-    diagnostics = dict(html_result.diagnostics or {})
-    runtime_trace = (
-        dict(diagnostics.get("browser_runtime_trace") or {})
-        if isinstance(diagnostics.get("browser_runtime_trace"), Mapping)
-        else {}
-    )
-    if stage is not None:
-        if not runtime.persist_storage_state:
-            runtime_trace["storage_state_save"] = {
-                "attempted": False,
-                "staged": False,
-                "saved": False,
-                "path": None,
-                "reason": "provider_runtime_fingerprint_boundary",
-            }
-            diagnostics["browser_runtime_trace"] = runtime_trace
-            return (
-                replace(
-                    html_result,
-                    diagnostics=diagnostics,
-                    staged_storage_state=None,
-                ),
-                [],
-            )
-        from ..browser_runtime.paths import commit_staged_storage_state
-
-        save_result = commit_staged_storage_state(
-            stage,
-            runtime,
-            runtime_context=context,
-        )
-        runtime_trace["storage_state_save"] = save_result
-        diagnostics["browser_runtime_trace"] = runtime_trace
-        warnings = (
-            []
-            if save_result.get("saved")
-            else [
-                "Provider HTML was accepted, but the staged browser storage state "
-                f"could not be saved ({save_result.get('reason') or 'save_failed'})."
-            ]
-        )
-        return (
-            replace(
-                html_result,
-                diagnostics=diagnostics,
-                staged_storage_state=None,
-            ),
-            warnings,
-        )
-
-    storage_result = runtime_trace.get("storage_state_save")
-    if (
-        runtime.persist_storage_state
-        and isinstance(storage_result, Mapping)
-        and not storage_result.get("saved")
-    ):
-        return (
-            replace(html_result, staged_storage_state=None),
-            [
-                "Provider HTML was accepted, but browser storage state was not "
-                f"staged ({storage_result.get('reason') or 'stage_failed'})."
-            ],
-        )
-    return replace(html_result, staged_storage_state=None), []
-
-
-__all__ = [
-    "_FAST_BROWSER_HTML_RETRY_KINDS",
-    "_FAST_BROWSER_HTML_TIMEOUT_MS",
-    "_FAST_BROWSER_HTML_WAIT_SECONDS",
-    "_FAST_BROWSER_HTML_WARM_WAIT_SECONDS",
-    "_browser_workflow_html_payload",
-    "_cached_browser_workflow_assets",
-    "_cached_browser_workflow_markdown",
-    "_fetch_browser_html_payload",
-    "_fetch_browser_html_payload_with_fast_path",
-    "extract_atypon_browser_workflow_markdown",
-    "extract_browser_workflow_asset_html_scopes",
-    "rewrite_inline_figure_links",
-]
-
-
 def _cached_browser_workflow_markdown(
     client: BrowserWorkflowClient,
     html_text: str,
@@ -500,12 +379,8 @@ def _cached_browser_workflow_assets(
     )
 
     def extract_assets() -> list[dict[str, Any]]:
-        body_asset_html, supplementary_asset_html = (
-            extract_browser_workflow_asset_html_scopes(
-                html_text,
-                source_url,
-                client.name,
-            )
+        body_asset_html, supplementary_asset_html = client.extract_asset_html_scopes(
+            html_text, source_url
         )
         return scoped_asset_extractor(
             body_asset_html,
@@ -548,7 +423,7 @@ def _browser_workflow_html_payload(
             browser_context_seed=dict(html_result.browser_context_seed or {}),
         ),
         warnings=list(warnings or []),
-        trace=trace_from_markers([fulltext_marker(client.name, "ok", route="html")]),
+        trace=[fulltext_event(client.name, "ok", route="html")],
     )
 
 
@@ -561,12 +436,13 @@ def _fetch_browser_html_payload(
     context: RuntimeContext,
     warnings: list[str] | None = None,
     html_fetcher: Callable[..., BrowserFetchedHtml] = fetch_html_with_browser,
-    policy: BrowserHtmlFetchPolicy = BrowserHtmlFetchPolicy(),
+    policy: BrowserHtmlFetchPolicy | None = None,
     browser_context_seed: Mapping[str, Any] | None = None,
-    prior_state: BrowserHtmlPriorAttemptState = BrowserHtmlPriorAttemptState(),
+    prior_state: BrowserHtmlPriorAttemptState | None = None,
 ) -> tuple[BrowserFetchedHtml, RawFulltextPayload]:
+    policy = policy or BrowserHtmlFetchPolicy()
+    prior_state = prior_state or BrowserHtmlPriorAttemptState()
     configured_timeout_ms = max(1, int(runtime.timeout_ms))
-    context.initialize_deadline(configured_timeout_ms / 1000.0)
     operation_cap_ms = min(
         configured_timeout_ms,
         policy.max_timeout_ms
@@ -574,7 +450,7 @@ def _fetch_browser_html_payload(
         else configured_timeout_ms,
     )
     try:
-        operation_timeout_ms = context.remaining_timeout_ms(operation_cap_ms)
+        operation_timeout_ms = context.browser_remaining_timeout_ms(operation_cap_ms)
     except TimeoutError as exc:
         raise BrowserRuntimeFailure(
             "browser_connect_timeout",
@@ -595,9 +471,9 @@ def _fetch_browser_html_payload(
         "disable_media": policy.disable_media,
         "runtime_context": context,
         "options": BrowserHtmlFetchOptions(
-            blocked_resource_types=profile.blocked_resource_types or None,
-            empty_script_response_urls=profile.empty_script_response_urls,
-            readiness_budget_seconds=profile.html_readiness_budget_seconds,
+            blocked_resource_types=profile.policy.blocked_resource_types or None,
+            empty_script_response_urls=profile.policy.empty_script_response_urls,
+            readiness_budget_seconds=profile.policy.html_readiness_budget_seconds,
         ),
     }
     if profile.html_readiness is not None:
@@ -658,7 +534,7 @@ def _fetch_browser_html_payload(
         "elapsed_ms": round((time.monotonic() - operation_started_at) * 1000, 3),
         "remaining_ms": max(
             0,
-            int(context.remaining_seconds() * 1000),
+            int(context.browser_remaining_seconds(configured_timeout_ms / 1000) * 1000),
         ),
     }
     attempt_record: dict[str, Any] = {
@@ -738,7 +614,7 @@ def _fetch_browser_html_payload(
             page_details["diagnostic_path"] = page_diagnostic["diagnostic_path"]
         exc.details = page_details
         exc.html_result = html_result
-        remaining_candidates = _remaining_wiley_review_candidates(
+        remaining_candidates = _remaining_review_candidates(
             client.name,
             html_candidates,
             html_result,
@@ -778,11 +654,7 @@ def _fetch_browser_html_payload(
     attempt_record["result"] = "success"
     result_diagnostics["html_attempts"] = [*attempt_history, attempt_record]
     html_result = replace(html_result, diagnostics=result_diagnostics)
-    html_result, storage_warnings = _commit_accepted_storage_state(
-        html_result,
-        runtime,
-        context=context,
-    )
+    storage_warnings: list[str] = []
     fetcher_attr = getattr(html_fetcher, "paper_fetch_html_fetcher_name", None)
     fetcher_name = runtime.backend
     if isinstance(fetcher_attr, str) and normalize_text(fetcher_attr).endswith("_fast"):
@@ -857,16 +729,16 @@ def _retry_candidates_after_fast_failure(
 ) -> list[str]:
     candidates = list(html_candidates)
     failure_kind = _browser_failure_kind(fast_failure) if fast_failure else ""
-    retry_incomplete = client.require_profile().retry_incomplete_html_candidates
+    retry_incomplete = client.require_profile().policy.retry_incomplete_html_candidates
     html_result = getattr(fast_failure, "html_result", None)
     if isinstance(html_result, BrowserFetchedHtml):
-        remaining_wiley_candidates = _remaining_wiley_review_candidates(
+        remaining_review_candidates = _remaining_review_candidates(
             client.name,
             candidates,
             html_result,
         )
-        if remaining_wiley_candidates:
-            return remaining_wiley_candidates
+        if remaining_review_candidates:
+            return remaining_review_candidates
     if (
         not isinstance(fast_failure, HtmlExtractionFailure)
         or (
@@ -899,7 +771,7 @@ def _fetch_browser_html_payload_with_fast_path(
     html_fetcher: Callable[..., BrowserFetchedHtml] = fetch_html_with_browser,
 ) -> tuple[BrowserFetchedHtml, RawFulltextPayload]:
     profile = client.require_profile()
-    if not profile.fast_html_attempt:
+    if not profile.policy.fast_html_attempt:
         return _fetch_browser_html_payload(
             client,
             html_candidates,
@@ -1015,3 +887,19 @@ def _fetch_browser_html_payload_with_fast_path(
         ):
             raise fast_failure from retry_failure
         raise
+
+
+__all__ = [
+    "_FAST_BROWSER_HTML_RETRY_KINDS",
+    "_FAST_BROWSER_HTML_TIMEOUT_MS",
+    "_FAST_BROWSER_HTML_WAIT_SECONDS",
+    "_FAST_BROWSER_HTML_WARM_WAIT_SECONDS",
+    "_browser_workflow_html_payload",
+    "_cached_browser_workflow_assets",
+    "_cached_browser_workflow_markdown",
+    "_fetch_browser_html_payload",
+    "_fetch_browser_html_payload_with_fast_path",
+    "extract_atypon_browser_workflow_markdown",
+    "extract_browser_workflow_asset_html_scopes",
+    "rewrite_inline_figure_links",
+]
