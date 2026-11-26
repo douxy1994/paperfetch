@@ -98,11 +98,6 @@ def test_backend_is_fixed_and_ignores_removed_selector():
 
 
 def test_byparr_reuses_executable_but_isolates_native_state(monkeypatch, tmp_path):
-    # This contract covers the legacy Linux x64 JSON-state owner.
-    monkeypatch.setattr(selection, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(
-        selection, "platform", SimpleNamespace(machine=lambda: "x86_64")
-    )
     binary = tmp_path / "camoufox"
     binary.touch()
     binary.chmod(0o755)
@@ -210,11 +205,6 @@ def test_static_status_does_not_prepare_source_or_browser(monkeypatch, tmp_path)
 
 
 def test_backend_cache_states_are_isolated(monkeypatch, tmp_path):
-    # This contract covers the legacy Linux x64 JSON-state owner.
-    monkeypatch.setattr(selection, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(
-        selection, "platform", SimpleNamespace(machine=lambda: "x86_64")
-    )
     from paper_fetch.capability_scope import capability_scopes_for_query
     from paper_fetch.providers.browser_runtime.paths import (
         default_provider_user_data_dir,

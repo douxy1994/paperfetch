@@ -1,13 +1,10 @@
 """ScienceDirect DOM boundary scenarios."""
 
-from types import SimpleNamespace
-
 import pytest
 from bs4 import BeautifulSoup
 
 from paper_fetch.providers import _elsevier_html as html
 from paper_fetch.providers._payloads import build_provider_payload
-from paper_fetch.providers.browser_runtime import selection
 from paper_fetch.providers.browser_runtime.api import load_runtime_config
 from paper_fetch.providers.elsevier import ElsevierClient
 
@@ -56,11 +53,6 @@ def test_main_response_matches_url_pii_and_doi():
 
 
 def test_backend_and_profile_are_isolated_from_pnas(monkeypatch, tmp_path):
-    # This contract covers the Linux x64 JSON-state owner.
-    monkeypatch.setattr(selection, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(
-        selection, "platform", SimpleNamespace(machine=lambda: "x86_64")
-    )
     env = {
         "XDG_DATA_HOME": str(tmp_path),
         "PAPER_FETCH_PNAS_BROWSER_BACKEND": "camoufox",
