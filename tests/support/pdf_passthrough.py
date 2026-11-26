@@ -3,7 +3,9 @@
 
 def verified_pdf_passthrough_article(fixture):
     from unittest import mock
+
     import pymupdf
+
     from tests import golden_corpus
 
     body = fixture.raw_path.read_bytes()
